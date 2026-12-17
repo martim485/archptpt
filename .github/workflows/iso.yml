@@ -20,7 +20,7 @@ jobs:
             su builder -c "git clone https://aur.archlinux.org/$p.git /tmp/$p && cd /tmp/$p && makepkg -si --noconfirm"
             cp /tmp/$p/*.pkg.tar.zst /tmp/repo/
           done
-          repo-add /tmp/repo/local.db.tar.gz /tmp/repo/*.pkg.tar.zst
+          repo-add /tmp/repo/custom.db.tar.gz /tmp/repo/*.pkg.tar.zst
 
       - name: Preparar
         run: |
@@ -55,7 +55,7 @@ jobs:
           ln -sf /usr/lib/systemd/system/lightdm.service $R/systemd/system/display-manager.service
           ln -sf /usr/lib/systemd/system/NetworkManager.service $R/systemd/system/multi-user.target.wants/NetworkManager.service
 
-          printf '\n[local]\nSigLevel = Optional TrustAll\nServer = file:///tmp/repo\n' >> p/pacman.conf
+          printf '\n[custom]\nSigLevel = Optional TrustAll\nServer = file:///tmp/repo\n' >> p/pacman.conf
           printf '%s\n' calamares-git ckbcomp grub efibootmgr os-prober sudo rsync squashfs-tools >> p/packages.x86_64
           grep -rl 'archisobasedir=' p/syslinux p/efiboot p/grub | xargs sed -i 's/archisobasedir=%INSTALL_DIR%/& copytoram=n/'
 
@@ -63,7 +63,8 @@ jobs:
           mkdir -p $C/modules $R/sudoers.d $R/skel/Desktop
           echo 'live ALL=(ALL) NOPASSWD: ALL' > $R/sudoers.d/live
           printf '[Desktop Entry]\nType=Application\nName=Instalar o Arch\nExec=sudo -E calamares\nIcon=system-software-install\n' > $R/skel/Desktop/instalar.desktop
-          chmod +x $R/skel/Desktop/instalar.desktop
+          # o mkarchiso ignora o chmod; as permissões definem-se no profiledef.sh
+          echo 'file_permissions+=(["/etc/skel/Desktop/instalar.desktop"]="0:0:755" ["/etc/sudoers.d/live"]="0:0:440")' >> p/profiledef.sh
 
           cat > $C/settings.conf <<'EOF'
           modules-search: [ local ]
@@ -126,7 +127,7 @@ jobs:
           printf 'efiBootLoader: "grub"\nefiBootloaderId: "arch"\ninstallEFIFallback: true\ngrubInstall: "grub-install"\ngrubMkconfig: "grub-mkconfig"\ngrubCfg: "/boot/grub/grub.cfg"\n' > $C/modules/bootloader.conf
 
           # Drivers, Bluetooth e impressoras
-          printf '%s\n' linux-firmware sof-firmware alsa-firmware broadcom-wl pipewire-audio \
+          printf '%s\n' linux-firmware sof-firmware alsa-firmware pipewire-audio \
             bluez bluez-utils blueman cups cups-pdf cups-filters ghostscript gutenprint \
             foomatic-db-engine foomatic-db foomatic-db-gutenprint-ppds hplip \
             system-config-printer avahi nss-mdns sane simple-scan >> p/packages.x86_64
