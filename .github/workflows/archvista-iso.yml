@@ -36,17 +36,29 @@ jobs:
           rm -rf p out /tmp/w
           cp -a /usr/share/archiso/configs/releng p
 
-          # Ativar [multilib] no pacman.conf do perfil
+          # Ativar [multilib] no pacman.conf do perfil (descomenta ou adiciona após [extra])
           python - <<'EOF'
+          import re
           from pathlib import Path
+
           p = Path("p/pacman.conf")
           txt = p.read_text(encoding="utf-8")
+
+          txt = re.sub(
+              r"(?m)^#\s*\[multilib\]\s*\n#\s*(Include\s*=\s*/etc/pacman\.d/mirrorlist)",
+              r"[multilib]\n\1",
+              txt,
+          )
+
           if "[multilib]" not in txt:
-              txt = txt.replace(
-                  "[extra]\nInclude = /etc/pacman.d/mirrorlist\n",
-                  "[extra]\nInclude = /etc/pacman.d/mirrorlist\n\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n",
-                  1,
-              )
+              m = re.search(r"(?m)^\[extra\]\s*\n(?:Include\s*=\s*/etc/pacman\.d/mirrorlist\s*\n?)+", txt)
+              block = "\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n"
+              if m:
+                  idx = m.end()
+                  txt = txt[:idx] + block + txt[idx:]
+              else:
+                  txt = txt + block
+
           p.write_text(txt, encoding="utf-8")
           EOF
 
@@ -78,7 +90,7 @@ jobs:
             intel-media-driver libva-intel-driver libva-mesa-driver libva-utils vdpauinfo \
             vulkan-tools mesa-utils \
             bluez bluez-utils bluez-hid2hci blueman \
-            cups cups-pdf cups-filters ghostscript gutenprint foomatic-db-engine foomatic-db foomatic-db-ppds foomatic-db-gutenprint-ppds hplip splix system-config-printer \
+            cups cups-pdf cups-filters ghostscript gutenprint foomatic-db-engine foomatic-db foomatic-db-ppds foomatic-db-gutenprint-ppds hplip system-config-printer \
             avahi nss-mdns sane simple-scan sane-airscan \
             pciutils usbutils lshw inxi dmidecode fwupd switcheroo-control power-profiles-daemon upower acpi acpid brightnessctl >> p/packages.x86_64
 
