@@ -51,7 +51,7 @@ jobs:
 
           printf '[Seat:*]\nautologin-user=live\nautologin-session=xfce\n' > $R/lightdm/lightdm.conf.d/50-live.conf
 
-          find $R/systemd/system \( -name 'systemd-networkd*' -o -name 'iwd.service' \) -delete
+          find $R/systemd/system \( -name 'systemd-networkd*' -o -name 'iwd.service' \) -prune -exec rm -rf {} +
           ln -sf /usr/lib/systemd/system/lightdm.service $R/systemd/system/display-manager.service
           ln -sf /usr/lib/systemd/system/NetworkManager.service $R/systemd/system/multi-user.target.wants/NetworkManager.service
 
