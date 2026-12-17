@@ -11,7 +11,7 @@ jobs:
     steps:
       - name: Instalador
         run: |
-          pacman -Syu --noconfirm archiso base-devel git
+          pacman -Syu --noconfirm archiso base-devel git python-pillow ttf-liberation
           sed -i 's/ debug / !debug /' /etc/makepkg.conf
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
@@ -25,7 +25,8 @@ jobs:
       - name: Preparar
         run: |
           cp -r /usr/share/archiso/configs/releng p
-          printf '%s\n' xorg-server xfce4 xfce4-goodies lightdm lightdm-gtk-greeter \
+          printf '%s\n' xorg-server xf86-input-libinput xfce4 xfce4-whiskermenu-plugin xfce4-taskmanager xfce4-notifyd xfce4-screenshooter \
+            thunar-archive-plugin file-roller mousepad ristretto lightdm lightdm-gtk-greeter \
             networkmanager network-manager-applet firefox firefox-i18n-pt-pt \
             pipewire pipewire-pulse wireplumber pavucontrol xfce4-pulseaudio-plugin \
             gvfs mesa vulkan-intel vulkan-radeon vulkan-nouveau >> p/packages.x86_64
@@ -90,6 +91,8 @@ jobs:
           efi:
             mountPoint: "/boot/efi"
           initialPartitioningChoice: none
+          defaultFileSystemType: "ext4"
+          availableFileSystemTypes: [ "ext4", "btrfs" ]
           EOF
           cat > $C/modules/mount.conf <<'EOF'
           extraMounts:
@@ -122,7 +125,17 @@ jobs:
             - "passwd -l root"
           EOF
           printf 'kernel: linux\n' > $C/modules/initcpio.conf
-          printf 'defaultGroups: [ wheel ]\nsudoersGroup: wheel\nautologinGroup: autologin\nsetRootPassword: false\n' > $C/modules/users.conf
+          cat > $C/modules/fstab.conf <<'EOF'
+          mountOptions:
+            default: defaults,noatime
+            btrfs: defaults,noatime,compress=zstd
+          ssdExtraMountOptions:
+            ext4: discard
+            btrfs: discard=async
+          efiMountOptions: umask=0077
+          crypttabOptions: luks
+          EOF
+          printf 'defaultGroups: [ wheel ]\nsudoersGroup: wheel\nautologinGroup: autologin\nsetRootPassword: false\nsetHostname: EtcFile\nwriteHostsFile: true\n' > $C/modules/users.conf
           printf 'displaymanagers: [ lightdm ]\nbasicSetup: false\ndefaultDesktopEnvironment:\n  executable: startxfce4\n  desktopFile: xfce\n' > $C/modules/displaymanager.conf
           printf 'efiBootLoader: "grub"\nefiBootloaderId: "arch"\ninstallEFIFallback: true\ngrubInstall: "grub-install"\ngrubMkconfig: "grub-mkconfig"\ngrubCfg: "/boot/grub/grub.cfg"\n' > $C/modules/bootloader.conf
 
@@ -131,8 +144,10 @@ jobs:
             bluez bluez-utils blueman cups cups-pdf cups-filters ghostscript gutenprint \
             foomatic-db-engine foomatic-db foomatic-db-gutenprint-ppds hplip \
             system-config-printer avahi nss-mdns sane simple-scan >> p/packages.x86_64
-          for s in bluetooth cups avahi-daemon; do
-            ln -sf /usr/lib/systemd/system/$s.service $R/systemd/system/multi-user.target.wants/$s.service
+          mkdir -p $R/systemd/system/sockets.target.wants
+          ln -sf /usr/lib/systemd/system/bluetooth.service $R/systemd/system/multi-user.target.wants/bluetooth.service
+          for s in cups avahi-daemon; do
+            ln -sf /usr/lib/systemd/system/$s.socket $R/systemd/system/sockets.target.wants/$s.socket
           done
 
           # Visual Windows 7
@@ -156,6 +171,7 @@ jobs:
           <channel name="xfwm4" version="1.0">
             <property name="general" type="empty">
               <property name="theme" type="string" value="Windows-7"/>
+              <property name="use_compositing" type="bool" value="false"/>
             </property>
           </channel>
           EOF
@@ -215,6 +231,67 @@ jobs:
           # Suporte a .exe (Wine)
           printf '%s\n' wine wine-mono wine-gecko winetricks vkd3d gnutls ttf-liberation >> p/packages.x86_64
           printf '[Default Applications]\napplication/x-ms-dos-executable=wine.desktop\napplication/vnd.microsoft.portable-executable=wine.desktop\napplication/x-msdownload=wine.desktop\napplication/x-msi=wine.desktop\n' > $R/skel/.config/mimeapps.list
+
+          # Menos RAM e CPU
+          printf '%s\n' zram-generator earlyoom >> p/packages.x86_64
+          printf '[zram0]\nzram-size = ram / 2\ncompression-algorithm = zstd\n' > $R/systemd/zram-generator.conf
+          mkdir -p $R/sysctl.d
+          printf 'vm.swappiness=100\nvm.vfs_cache_pressure=100\n' > $R/sysctl.d/99-leve.conf
+          mkdir -p $R/systemd/journald.conf.d
+          printf '[Journal]\nSystemMaxUse=50M\nRuntimeMaxUse=30M\n' > $R/systemd/journald.conf.d/00-limite.conf
+          ln -sf /usr/lib/systemd/system/earlyoom.service $R/systemd/system/multi-user.target.wants/earlyoom.service
+          find $R/systemd/system \( -name 'reflector.service' -o -name 'choose-mirror.service' -o -name 'livecd-talk.service' -o -name 'livecd-alsa-restore.service' \) -prune -exec rm -rf {} +
+
+          # Papel de parede
+          mkdir -p p/airootfs/usr/share/backgrounds
+          cat > /tmp/gen.py <<'EOF'
+          from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageChops
+          W, H = 1920, 1080
+          base = Image.new("RGB", (W, H))
+          d = ImageDraw.Draw(base)
+          for y in range(H):
+              t = y / H
+              d.line([(0, y), (W, y)], fill=(int(5 + 25 * t), int(35 + 85 * t), int(85 + 120 * t)))
+          glow = Image.new("RGB", (W, H), (0, 0, 0))
+          g = ImageDraw.Draw(glow)
+          g.ellipse((300, -300, 1700, 500), fill=(70, 150, 230))
+          g.ellipse((900, 500, 2100, 1300), fill=(30, 110, 200))
+          glow = glow.filter(ImageFilter.GaussianBlur(160))
+          img = ImageChops.screen(base, glow).convert("RGBA")
+          rays = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+          r = ImageDraw.Draw(rays)
+          for x0, x1, a in [(600, 1100, 40), (900, 1500, 30), (1200, 1900, 25), (300, 700, 22)]:
+              r.polygon([(960, -50), (x0, H), (x1, H)], fill=(190, 225, 255, a))
+          rays = rays.filter(ImageFilter.GaussianBlur(40))
+          img = Image.alpha_composite(img, rays)
+          try:
+              f = ImageFont.truetype("/usr/share/fonts/liberation/LiberationSans-Regular.ttf", 34)
+              t = ImageDraw.Draw(img)
+              t.text((W - 60, H - 80), "Martim Loução", font=f, fill=(255, 255, 255, 170), anchor="rs")
+          except Exception:
+              pass
+          img.convert("RGB").save("p/airootfs/usr/share/backgrounds/martim.png")
+          EOF
+          python /tmp/gen.py
+          printf '%s\n' xorg-xrandr >> p/packages.x86_64
+          printf '[greeter]\nbackground=/usr/share/backgrounds/martim.png\n' > $R/lightdm/lightdm-gtk-greeter.conf
+          mkdir -p $R/skel/.config/autostart
+          mkdir -p p/airootfs/usr/local/bin
+          cat > p/airootfs/usr/local/bin/martim-wallpaper.sh <<'EOF'
+          #!/bin/sh
+          [ -f "$HOME/.config/.wp-feito" ] && exit 0
+          sleep 4
+          IMG=/usr/share/backgrounds/martim.png
+          for m in $(xrandr --listmonitors | awk 'NR>1{print $NF}'); do
+            xfconf-query -c xfce4-desktop -p /backdrop/screen0/monitor$m/workspace0/last-image -n -t string -s "$IMG"
+            xfconf-query -c xfce4-desktop -p /backdrop/screen0/monitor$m/workspace0/image-style -n -t int -s 5
+          done
+          for p in $(xfconf-query -c xfce4-desktop -l | grep last-image); do
+            xfconf-query -c xfce4-desktop -p "$p" -s "$IMG"
+          done
+          touch "$HOME/.config/.wp-feito"
+          EOF
+          printf '[Desktop Entry]\nType=Application\nName=Papel de parede\nExec=sh /usr/local/bin/martim-wallpaper.sh\n' > $R/skel/.config/autostart/martim-wallpaper.desktop
 
       - name: Compilar
         run: mkarchiso -v -w /tmp/w -o out p
