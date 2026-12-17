@@ -1,0 +1,227 @@
+name: ISO
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  iso:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --privileged
+    steps:
+      - name: Instalador
+        run: |
+          pacman -Syu --noconfirm archiso base-devel git
+          sed -i 's/ debug / !debug /' /etc/makepkg.conf
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          mkdir -p /tmp/repo
+          for p in ckbcomp calamares-git; do
+            su builder -c "git clone https://aur.archlinux.org/$p.git /tmp/$p && cd /tmp/$p && makepkg -si --noconfirm"
+            cp /tmp/$p/*.pkg.tar.zst /tmp/repo/
+          done
+          repo-add /tmp/repo/custom.db.tar.gz /tmp/repo/*.pkg.tar.zst
+
+      - name: Preparar
+        run: |
+          cp -r /usr/share/archiso/configs/releng p
+          printf '%s\n' xorg-server xfce4 xfce4-goodies lightdm lightdm-gtk-greeter \
+            networkmanager network-manager-applet firefox firefox-i18n-pt-pt \
+            pipewire pipewire-pulse wireplumber pavucontrol xfce4-pulseaudio-plugin \
+            gvfs mesa vulkan-intel vulkan-radeon vulkan-nouveau >> p/packages.x86_64
+
+          R=p/airootfs/etc
+          mkdir -p $R/pacman.d/hooks $R/lightdm/lightdm.conf.d $R/X11/xorg.conf.d \
+            $R/systemd/system/multi-user.target.wants
+
+          echo 'LANG=pt_PT.UTF-8' > $R/locale.conf
+          echo 'KEYMAP=pt-latin1' > $R/vconsole.conf
+          ln -sf /usr/share/zoneinfo/Europe/Lisbon $R/localtime
+          printf 'Section "InputClass"\n Identifier "kb"\n MatchIsKeyboard "on"\n Option "XkbLayout" "pt"\nEndSection\n' > $R/X11/xorg.conf.d/00-keyboard.conf
+
+          cat > $R/pacman.d/hooks/99-live.hook <<'EOF'
+          [Trigger]
+          Operation = Install
+          Type = Package
+          Target = glibc
+          [Action]
+          When = PostTransaction
+          Exec = /bin/sh -c "echo 'pt_PT.UTF-8 UTF-8' >> /etc/locale.gen; locale-gen; groupadd -rf autologin; useradd -m -G wheel,autologin live; passwd -d live"
+          EOF
+
+          printf '[Seat:*]\nautologin-user=live\nautologin-session=xfce\n' > $R/lightdm/lightdm.conf.d/50-live.conf
+
+          find $R/systemd/system \( -name 'systemd-networkd*' -o -name 'iwd.service' \) -prune -exec rm -rf {} +
+          ln -sf /usr/lib/systemd/system/lightdm.service $R/systemd/system/display-manager.service
+          ln -sf /usr/lib/systemd/system/NetworkManager.service $R/systemd/system/multi-user.target.wants/NetworkManager.service
+
+          printf '\n[custom]\nSigLevel = Optional TrustAll\nServer = file:///tmp/repo\n' >> p/pacman.conf
+          printf '%s\n' calamares-git ckbcomp grub efibootmgr os-prober sudo rsync squashfs-tools >> p/packages.x86_64
+          grep -rl 'archisobasedir=' p/syslinux p/efiboot p/grub | xargs sed -i 's/archisobasedir=%INSTALL_DIR%/& copytoram=n/'
+
+          C=$R/calamares
+          mkdir -p $C/modules $R/sudoers.d $R/skel/Desktop
+          echo 'live ALL=(ALL) NOPASSWD: ALL' > $R/sudoers.d/live
+          printf '[Desktop Entry]\nType=Application\nName=Instalar o Arch\nExec=sudo -E calamares\nIcon=system-software-install\n' > $R/skel/Desktop/instalar.desktop
+          # o mkarchiso ignora o chmod; as permissões definem-se no profiledef.sh
+          echo 'file_permissions+=(["/etc/skel/Desktop/instalar.desktop"]="0:0:755" ["/etc/sudoers.d/live"]="0:0:440")' >> p/profiledef.sh
+
+          cat > $C/settings.conf <<'EOF'
+          modules-search: [ local ]
+          sequence:
+          - show: [ welcome, locale, keyboard, partition, users, summary ]
+          - exec: [ partition, mount, unpackfs, machineid, fstab, locale, keyboard, localecfg, shellprocess, initcpiocfg, initcpio, users, displaymanager, networkcfg, hwclock, grubcfg, bootloader, umount ]
+          - show: [ finished ]
+          branding: default
+          prompt-install: true
+          EOF
+          cat > $C/modules/welcome.conf <<'EOF'
+          requirements:
+            requiredStorage: 15
+            requiredRam: 1.0
+            check: [ storage, ram, root ]
+            required: [ storage, ram, root ]
+          EOF
+          cat > $C/modules/locale.conf <<'EOF'
+          region: "Europe"
+          zone: "Lisbon"
+          EOF
+          cat > $C/modules/partition.conf <<'EOF'
+          efi:
+            mountPoint: "/boot/efi"
+          initialPartitioningChoice: none
+          EOF
+          cat > $C/modules/mount.conf <<'EOF'
+          extraMounts:
+            - { device: proc, fs: proc, mountPoint: /proc }
+            - { device: sys, fs: sysfs, mountPoint: /sys }
+            - { device: /dev, mountPoint: /dev, options: [ bind ] }
+            - { device: tmpfs, fs: tmpfs, mountPoint: /run }
+            - { device: /run/udev, mountPoint: /run/udev, options: [ bind ] }
+          extraMountsEfi:
+            - { device: efivarfs, fs: efivarfs, mountPoint: /sys/firmware/efi/efivars }
+          EOF
+          cat > $C/modules/unpackfs.conf <<'EOF'
+          unpack:
+            - source: /run/archiso/bootmnt/arch/x86_64/airootfs.sfs
+              sourcefs: squashfs
+              destination: ""
+          EOF
+          cat > $C/modules/shellprocess.conf <<'EOF'
+          dontChroot: false
+          timeout: 600
+          script:
+            - "cp /usr/lib/modules/*/vmlinuz /boot/vmlinuz-linux"
+            - "rm -f /etc/mkinitcpio.conf.d/archiso.conf"
+            - "printf \"ALL_kver='/boot/vmlinuz-linux'\\nPRESETS=('default')\\ndefault_image='/boot/initramfs-linux.img'\\n\" > /etc/mkinitcpio.d/linux.preset"
+            - "userdel -r live"
+            - "rm -rf /etc/sudoers.d/live /etc/lightdm/lightdm.conf.d/50-live.conf /etc/pacman.d/hooks/99-live.hook /etc/calamares /etc/skel/Desktop/instalar.desktop"
+            - "rm -rf /etc/systemd/system/getty@tty1.service.d /etc/systemd/journald.conf.d/volatile-storage.conf /etc/systemd/logind.conf.d"
+            - "rm -f /etc/systemd/system/etc-pacman.d-gnupg.mount /etc/systemd/system/pacman-init.service /etc/systemd/system/multi-user.target.wants/pacman-init.service /etc/systemd/system/multi-user.target.wants/sshd.service"
+            - "pacman-key --init && pacman-key --populate archlinux"
+            - "passwd -l root"
+          EOF
+          printf 'kernel: linux\n' > $C/modules/initcpio.conf
+          printf 'defaultGroups: [ wheel ]\nsudoersGroup: wheel\nautologinGroup: autologin\nsetRootPassword: false\n' > $C/modules/users.conf
+          printf 'displaymanagers: [ lightdm ]\nbasicSetup: false\ndefaultDesktopEnvironment:\n  executable: startxfce4\n  desktopFile: xfce\n' > $C/modules/displaymanager.conf
+          printf 'efiBootLoader: "grub"\nefiBootloaderId: "arch"\ninstallEFIFallback: true\ngrubInstall: "grub-install"\ngrubMkconfig: "grub-mkconfig"\ngrubCfg: "/boot/grub/grub.cfg"\n' > $C/modules/bootloader.conf
+
+          # Drivers, Bluetooth e impressoras
+          printf '%s\n' linux-firmware sof-firmware alsa-firmware pipewire-audio \
+            bluez bluez-utils blueman cups cups-pdf cups-filters ghostscript gutenprint \
+            foomatic-db-engine foomatic-db foomatic-db-gutenprint-ppds hplip \
+            system-config-printer avahi nss-mdns sane simple-scan >> p/packages.x86_64
+          for s in bluetooth cups avahi-daemon; do
+            ln -sf /usr/lib/systemd/system/$s.service $R/systemd/system/multi-user.target.wants/$s.service
+          done
+
+          # Visual Windows 7
+          mkdir -p p/airootfs/usr/share/themes p/airootfs/usr/share/icons
+          git clone --depth 1 https://github.com/B00merang-Project/Windows-7 p/airootfs/usr/share/themes/Windows-7
+          git clone --depth 1 https://github.com/B00merang-Artwork/Windows-7 p/airootfs/usr/share/icons/Windows-7
+          rm -rf p/airootfs/usr/share/themes/Windows-7/.git p/airootfs/usr/share/icons/Windows-7/.git
+          X=$R/skel/.config/xfce4/xfconf/xfce-perchannel-xml
+          mkdir -p $X
+          cat > $X/xsettings.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xsettings" version="1.0">
+            <property name="Net" type="empty">
+              <property name="ThemeName" type="string" value="Windows-7"/>
+              <property name="IconThemeName" type="string" value="Windows-7"/>
+            </property>
+          </channel>
+          EOF
+          cat > $X/xfwm4.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfwm4" version="1.0">
+            <property name="general" type="empty">
+              <property name="theme" type="string" value="Windows-7"/>
+            </property>
+          </channel>
+          EOF
+          cat > $X/xfce4-panel.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-panel" version="1.0">
+            <property name="configver" type="int" value="2"/>
+            <property name="panels" type="array">
+              <value type="int" value="1"/>
+              <property name="panel-1" type="empty">
+                <property name="position" type="string" value="p=8;x=0;y=0"/>
+                <property name="position-locked" type="bool" value="true"/>
+                <property name="length" type="uint" value="100"/>
+                <property name="size" type="uint" value="40"/>
+                <property name="plugin-ids" type="array">
+                  <value type="int" value="1"/><value type="int" value="2"/><value type="int" value="3"/>
+                  <value type="int" value="4"/><value type="int" value="5"/><value type="int" value="6"/>
+                </property>
+              </property>
+            </property>
+            <property name="plugins" type="empty">
+              <property name="plugin-1" type="string" value="whiskermenu"/>
+              <property name="plugin-2" type="string" value="tasklist"/>
+              <property name="plugin-3" type="string" value="separator">
+                <property name="expand" type="bool" value="true"/>
+                <property name="style" type="uint" value="0"/>
+              </property>
+              <property name="plugin-4" type="string" value="systray"/>
+              <property name="plugin-5" type="string" value="pulseaudio"/>
+              <property name="plugin-6" type="string" value="clock"/>
+            </property>
+          </channel>
+          EOF
+
+          # Autoria
+          sed -i 's|^iso_name=.*|iso_name="martim-arch"|; s|^iso_publisher=.*|iso_publisher="Martim Loução"|; s|^iso_application=.*|iso_application="Arch Linux - Edição Martim Loução"|' p/profiledef.sh
+          cat > $R/pacman.d/hooks/98-autor.hook <<'EOF'
+          [Trigger]
+          Operation = Install
+          Operation = Upgrade
+          Type = Package
+          Target = filesystem
+          [Action]
+          When = PostTransaction
+          Exec = /bin/sh -c "sed -i 's|^PRETTY_NAME=.*|PRETTY_NAME=\"Arch Linux - Martim Loução\"|' /usr/lib/os-release"
+          EOF
+          cat > $R/pacman.d/hooks/98-instalador.hook <<'EOF'
+          [Trigger]
+          Operation = Install
+          Type = Package
+          Target = calamares-git
+          [Action]
+          When = PostTransaction
+          Exec = /bin/sh -c "sed -i -e 's|Generic GNU/Linux|Arch Linux - Martim Loução|g' -e 's|Generic|Arch Linux - Martim Loução|g' /usr/share/calamares/branding/default/branding.desc || true"
+          EOF
+
+          # Suporte a .exe (Wine)
+          printf '%s\n' wine wine-mono wine-gecko winetricks vkd3d gnutls ttf-liberation >> p/packages.x86_64
+          printf '[Default Applications]\napplication/x-ms-dos-executable=wine.desktop\napplication/vnd.microsoft.portable-executable=wine.desktop\napplication/x-msdownload=wine.desktop\napplication/x-msi=wine.desktop\n' > $R/skel/.config/mimeapps.list
+
+      - name: Compilar
+        run: mkarchiso -v -w /tmp/w -o out p
+
+      - name: Guardar
+        uses: actions/upload-artifact@v4
+        with:
+          name: martim-arch
+          path: out/*.iso
+          compression-level: 0
