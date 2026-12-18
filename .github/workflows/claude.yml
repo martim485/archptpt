@@ -14,7 +14,7 @@ jobs:
           set -euo pipefail
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --noconfirm archiso base-devel git sudo python-pillow ttf-liberation
+          pacman -Syu --noconfirm archiso base-devel git sudo python-pillow ttf-liberation librsvg
           sed -i 's/ debug / !debug /' /etc/makepkg.conf
           id builder >/dev/null 2>&1 || useradd --create-home builder
           printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder
@@ -36,13 +36,9 @@ jobs:
           rm -rf p out /tmp/w
           cp -a /usr/share/archiso/configs/releng p
 
-          # Ativar [multilib] no pacman.conf do perfil
           grep -q '^\[multilib\]' p/pacman.conf || printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> p/pacman.conf
-
-          # Repositório local para o pacote Calamares compilado a partir do AUR
           sed -i '/^\[core\]/i [custom]\nSigLevel = Optional TrustAll\nServer = file:///tmp/repo\n' p/pacman.conf
 
-          # Base, ambiente XFCE, rede, som, instalador, Wine e otimizações
           printf '%s\n' \
             linux linux-headers \
             xorg-server xorg-xinit xorg-xrandr xorg-xdpyinfo xf86-input-libinput xf86-input-evdev xf86-input-wacom \
@@ -57,9 +53,8 @@ jobs:
             alsa-lib alsa-plugins libpulse openal mpg123 cups dosbox ffmpeg gnutls giflib libpng libldap libxslt gsm \
             gstreamer gst-plugins-base gst-plugins-base-libs gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav \
             libgphoto2 libusb libxcomposite libxinerama ocl-icd pcsclite perl samba sane sdl2-compat unixodbc v4l-utils \
-            zram-generator earlyoom >> p/packages.x86_64
+            zram-generator earlyoom xcape zenity light-locker >> p/packages.x86_64
 
-          # Drivers, firmwares, microcodes, áudio, rede, Bluetooth, impressoras, scanners e DKMS
           printf '%s\n' \
             linux-firmware intel-ucode amd-ucode sof-firmware alsa-firmware alsa-ucm-conf alsa-utils \
             dkms broadcom-wl-dkms \
@@ -74,7 +69,6 @@ jobs:
             avahi nss-mdns sane simple-scan sane-airscan \
             pciutils usbutils lshw inxi dmidecode fwupd switcheroo-control power-profiles-daemon upower acpi acpid brightnessctl >> p/packages.x86_64
 
-          # Remove (com aviso) pacotes que não existam nos repositórios, em vez de falhar a compilação
           mkdir -p /tmp/pdb/sync
           if pacman --config p/pacman.conf -b /tmp/pdb -Sy >/dev/null 2>&1; then
             awk 'NF && !/^#/ && !seen[$0]++' p/packages.x86_64 > /tmp/pk.txt
@@ -122,7 +116,6 @@ jobs:
             ln -sf "/usr/lib/systemd/system/$s.socket" "$R/systemd/system/sockets.target.wants/$s.socket"
           done
 
-          # Desativa copy-to-RAM apenas onde ainda não exista copytoram=
           while IFS= read -r -d '' f; do
             if grep -q 'archisobasedir=%INSTALL_DIR%' "$f" && ! grep -q 'copytoram=' "$f"; then
               sed -i 's/archisobasedir=%INSTALL_DIR%/& copytoram=n/g' "$f"
@@ -134,12 +127,11 @@ jobs:
           echo 'live ALL=(ALL) NOPASSWD: ALL' > "$R/sudoers.d/live"
           printf '[Desktop Entry]\nType=Application\nName=Instalar o Arch\nExec=sudo -E calamares\nIcon=archvista\n' > "$R/skel/Desktop/instalar.desktop"
 
-          # Garante entrada única de file_permissions no profiledef.sh
           python - <<'EOF'
           from pathlib import Path
           prof = Path("p/profiledef.sh")
           txt = prof.read_text(encoding="utf-8")
-          entry = 'file_permissions+=(["/etc/skel/Desktop/instalar.desktop"]="0:0:755" ["/etc/sudoers.d/live"]="0:0:440" ["/usr/local/bin/archvista-brand-os"]="0:0:755" ["/usr/local/bin/archvista-about"]="0:0:755" ["/usr/local/bin/archvista-hardware-report"]="0:0:755" ["/usr/local/bin/martim-wallpaper.sh"]="0:0:755")'
+          entry = 'file_permissions+=(["/etc/skel/Desktop/instalar.desktop"]="0:0:755" ["/etc/sudoers.d/live"]="0:0:440" ["/usr/local/bin/archvista-brand-os"]="0:0:755" ["/usr/local/bin/archvista-about"]="0:0:755" ["/usr/local/bin/archvista-hardware-report"]="0:0:755" ["/usr/local/bin/martim-wallpaper.sh"]="0:0:755" ["/usr/local/bin/archvista-winx"]="0:0:755")'
           if entry not in txt:
               txt = txt.rstrip() + "\n" + entry + "\n"
               prof.write_text(txt, encoding="utf-8")
@@ -177,7 +169,7 @@ jobs:
                 - umount
             - show:
                 - finished
-          branding: default
+          branding: archvista
           prompt-install: true
           EOF
 
@@ -209,7 +201,8 @@ jobs:
             - { device: /dev, mountPoint: /dev, options: [ bind ] }
             - { device: tmpfs, fs: tmpfs, mountPoint: /run }
             - { device: /run/udev, mountPoint: /run/udev, options: [ bind ] }
-            - { device: efivarfs, fs: efivarfs, mountPoint: /sys/firmware/efi/efivars, efi: true }
+          extraMountsEfi:
+            - { device: efivarfs, fs: efivarfs, mountPoint: /sys/firmware/efi/efivars }
           EOF
 
           cat > "$C/modules/unpackfs.conf" <<'EOF'
@@ -224,7 +217,8 @@ jobs:
           timeout: 600
           script:
             - |
-              cp /usr/lib/modules/*/vmlinuz /boot/vmlinuz-linux
+              KERNEL_IMAGE="$(find /usr/lib/modules -mindepth 2 -maxdepth 2 -name vmlinuz -print -quit)"
+              test -n "$KERNEL_IMAGE" && cp "$KERNEL_IMAGE" /boot/vmlinuz-linux
               rm -f /etc/mkinitcpio.conf.d/archiso.conf
               printf "ALL_kver='/boot/vmlinuz-linux'\nPRESETS=('default')\ndefault_image='/boot/initramfs-linux.img'\n" > /etc/mkinitcpio.d/linux.preset
               pacman -Rns --noconfirm calamares-git || true
@@ -262,7 +256,6 @@ jobs:
           printf 'displaymanagers: [ lightdm ]\nbasicSetup: false\ndefaultDesktopEnvironment:\n  executable: startxfce4\n  desktopFile: xfce\n' > "$C/modules/displaymanager.conf"
           printf 'efiBootLoader: "grub"\nefiBootloaderId: "ArchVista"\ninstallEFIFallback: true\ngrubInstall: "grub-install"\ngrubMkconfig: "grub-mkconfig"\ngrubCfg: "/boot/grub/grub.cfg"\n' > "$C/modules/bootloader.conf"
 
-          # Identidade visual e identificação do ArchVista
           mkdir -p p/airootfs/usr/share/pixmaps p/airootfs/usr/share/icons/hicolor/scalable/apps p/airootfs/usr/local/bin p/airootfs/usr/share/applications
           cat > p/airootfs/usr/share/pixmaps/archvista-logo.svg <<'EOF'
           <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
@@ -313,7 +306,7 @@ jobs:
           Target = calamares-git
           [Action]
           When = PostTransaction
-          Exec = /bin/sh -c "sed -i -e 's|Generic GNU/Linux|ArchVista|g' -e 's|Generic|ArchVista|g' /usr/share/calamares/branding/default/branding.desc || true"
+          Exec = /bin/sh -c "sed -i -e 's|Generic GNU/Linux|ArchVista|g' -e 's|Generic|ArchVista|g' /usr/share/calamares/branding/archvista/branding.desc || true"
           EOF
 
           DOC=p/airootfs/usr/share/doc/archvista
@@ -383,7 +376,104 @@ jobs:
           Terminal=false
           EOF
 
-          # Visual Windows 7
+          B="$C/branding/archvista"
+          mkdir -p "$B"
+          rsvg-convert -w 256 -h 256 p/airootfs/usr/share/pixmaps/archvista-logo.svg -o "$B/logo.png" \
+            || python -c "from PIL import Image; Image.new('RGB',(256,256),'#102c58').save('$B/logo.png')"
+          cat > "$B/branding.desc" <<'EOF'
+          ---
+          componentName: archvista
+          strings:
+            productName: ArchVista
+            shortProductName: ArchVista
+            version: "2026"
+            shortVersion: "2026"
+            versionedName: ArchVista 2026
+            shortVersionedName: ArchVista
+            bootloaderEntryName: ArchVista
+            productUrl: https://archlinux.org
+            supportUrl: https://wiki.archlinux.org
+            knownIssuesUrl: https://wiki.archlinux.org
+            releaseNotesUrl: https://archlinux.org
+          images:
+            productLogo: "logo.png"
+            productIcon: "logo.png"
+          slideshow: "show.qml"
+          slideshowAPI: 2
+          style:
+            sidebarBackground: "#0b2a55"
+            sidebarText: "#ffffff"
+            sidebarTextSelect: "#0b2a55"
+            sidebarTextHighlight: "#55c8ff"
+          EOF
+          cat > "$B/show.qml" <<'EOF'
+          import QtQuick 2.0
+          import calamares.slideshow 1.0
+
+          Presentation {
+              id: presentation
+
+              Timer {
+                  interval: 7000
+                  running: presentation.activatedInCalamares
+                  repeat: true
+                  onTriggered: presentation.goToNextSlide()
+              }
+
+              Slide {
+                  Rectangle { anchors.fill: parent; color: "#0b2a55" }
+                  Text {
+                      anchors.centerIn: parent
+                      width: parent.width * 0.8
+                      horizontalAlignment: Text.AlignHCenter
+                      wrapMode: Text.WordWrap
+                      color: "#ffffff"
+                      font.pixelSize: 26
+                      text: "<font color='#55c8ff'><b>Bem-vindo ao ArchVista</b></font><br/><br/>Uma distribuição criada por <b>Martim Loução</b>,<br/>baseada em Arch Linux."
+                  }
+              }
+
+              Slide {
+                  Rectangle { anchors.fill: parent; color: "#0b2a55" }
+                  Text {
+                      anchors.centerIn: parent
+                      width: parent.width * 0.8
+                      horizontalAlignment: Text.AlignHCenter
+                      wrapMode: Text.WordWrap
+                      color: "#ffffff"
+                      font.pixelSize: 26
+                      text: "<font color='#55c8ff'><b>Sobre o ArchVista</b></font><br/><br/>Ambiente XFCE com um visual inspirado no Windows 7,<br/>em português de Portugal."
+                  }
+              }
+
+              Slide {
+                  Rectangle { anchors.fill: parent; color: "#0b2a55" }
+                  Text {
+                      anchors.centerIn: parent
+                      width: parent.width * 0.8
+                      horizontalAlignment: Text.AlignHCenter
+                      wrapMode: Text.WordWrap
+                      color: "#ffffff"
+                      font.pixelSize: 26
+                      text: "<font color='#55c8ff'><b>Pronto para usar</b></font><br/><br/>Wine para abrir programas .exe, Bluetooth, impressoras<br/>e drivers para a maioria do hardware."
+                  }
+              }
+
+              Slide {
+                  Rectangle { anchors.fill: parent; color: "#0b2a55" }
+                  Text {
+                      anchors.centerIn: parent
+                      width: parent.width * 0.8
+                      horizontalAlignment: Text.AlignHCenter
+                      wrapMode: Text.WordWrap
+                      color: "#ffffff"
+                      font.pixelSize: 26
+                      text: "<font color='#55c8ff'><b>Leve e rápido</b></font><br/><br/>Otimizado para consumir pouca memória e CPU,<br/>ideal para computadores mais fracos."
+                  }
+              }
+          }
+          EOF
+
           mkdir -p p/airootfs/usr/share/themes p/airootfs/usr/share/icons
           rm -rf p/airootfs/usr/share/themes/Windows-7 p/airootfs/usr/share/icons/Windows-7
           git clone --depth 1 https://github.com/B00merang-Project/Windows-7 p/airootfs/usr/share/themes/Windows-7
@@ -410,7 +500,6 @@ jobs:
             </property>
           </channel>
           EOF
-
           cat > "$X/xfce4-panel.xml" <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <channel name="xfce4-panel" version="1.0">
@@ -441,11 +530,71 @@ jobs:
             </property>
           </channel>
           EOF
+          cat > "$X/xfce4-keyboard-shortcuts.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-keyboard-shortcuts" version="1.0">
+            <property name="commands" type="empty">
+              <property name="custom" type="empty">
+                <property name="override" type="bool" value="true"/>
+                <property name="&lt;Primary&gt;Escape" type="string" value="xfce4-popup-whiskermenu"/>
+                <property name="&lt;Super&gt;e" type="string" value="thunar"/>
+                <property name="&lt;Super&gt;r" type="string" value="xfrun4"/>
+                <property name="&lt;Super&gt;x" type="string" value="sh /usr/local/bin/archvista-winx"/>
+                <property name="&lt;Super&gt;l" type="string" value="xflock4"/>
+                <property name="&lt;Super&gt;i" type="string" value="xfce4-settings-manager"/>
+                <property name="&lt;Primary&gt;&lt;Shift&gt;Escape" type="string" value="xfce4-taskmanager"/>
+                <property name="&lt;Super&gt;Print" type="string" value="xfce4-screenshooter"/>
+              </property>
+            </property>
+            <property name="xfwm4" type="empty">
+              <property name="custom" type="empty">
+                <property name="override" type="bool" value="true"/>
+                <property name="&lt;Super&gt;d" type="string" value="show_desktop_key"/>
+              </property>
+            </property>
+          </channel>
+          EOF
 
-          # .exe abrem com o Wine
-          printf '[Default Applications]\napplication/x-ms-dos-executable=wine.desktop\napplication/vnd.microsoft.portable-executable=wine.desktop\napplication/x-msdownload=wine.desktop\napplication/x-msi=wine.desktop\n' > "$R/skel/.config/mimeapps.list"
+          mkdir -p p/airootfs/etc/xdg/autostart
+          cat > p/airootfs/etc/xdg/autostart/xcape.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Tecla Windows
+          Exec=sh -c "xcape -e 'Super_L=Control_L|Escape;Super_R=Control_L|Escape'"
+          EOF
 
-          # Papel de parede
+          cat > p/airootfs/usr/local/bin/archvista-winx <<'EOF'
+          #!/bin/sh
+          c=$(zenity --list --title="Menu rápido" --text="Win + X" --hide-header --column="Ação" \
+            "Explorador de ficheiros" "Gestor de tarefas" "Definições" "Terminal" "Executar..." \
+            "Relatório de hardware" "Terminar sessão" "Reiniciar" "Desligar" --width=320 --height=430) || exit 0
+          case "$c" in
+            "Explorador de ficheiros") exec thunar ;;
+            "Gestor de tarefas") exec xfce4-taskmanager ;;
+            "Definições") exec xfce4-settings-manager ;;
+            "Terminal") exec xfce4-terminal ;;
+            "Executar...") exec xfrun4 ;;
+            "Relatório de hardware") exec xfce4-terminal -x sh /usr/local/bin/archvista-hardware-report ;;
+            "Terminar sessão") exec xfce4-session-logout --logout ;;
+            "Reiniciar") exec systemctl reboot ;;
+            "Desligar") exec systemctl poweroff ;;
+          esac
+          EOF
+          chmod 755 p/airootfs/usr/local/bin/archvista-winx
+
+          mkdir -p "$R/binfmt.d" p/airootfs/usr/share/applications
+          printf ':DOSWin:M::MZ::/usr/bin/wine:\n' > "$R/binfmt.d/wine.conf"
+          cat > p/airootfs/usr/share/applications/wine-exe.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Abrir com Wine
+          Exec=wine start /unix %f
+          MimeType=application/x-ms-dos-executable;application/vnd.microsoft.portable-executable;application/x-msdownload;application/x-msi;
+          NoDisplay=true
+          Terminal=false
+          EOF
+          printf '[Default Applications]\napplication/x-ms-dos-executable=wine-exe.desktop;wine.desktop\napplication/vnd.microsoft.portable-executable=wine-exe.desktop;wine.desktop\napplication/x-msdownload=wine-exe.desktop;wine.desktop\napplication/x-msi=wine-exe.desktop;wine.desktop\n' > "$R/skel/.config/mimeapps.list"
+
           mkdir -p p/airootfs/usr/share/backgrounds
           cat > /tmp/gen.py <<'EOF'
           from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageChops
@@ -474,7 +623,6 @@ jobs:
           except Exception:
               pass
           img.convert("RGB").save("p/airootfs/usr/share/backgrounds/martim.png")
-
           EOF
           python /tmp/gen.py
           printf '[greeter]\nbackground=/usr/share/backgrounds/martim.png\n' > "$R/lightdm/lightdm-gtk-greeter.conf"
@@ -493,15 +641,18 @@ jobs:
           done
           touch "$HOME/.config/.wp-feito"
           EOF
+          chmod 755 p/airootfs/usr/local/bin/martim-wallpaper.sh
           printf '[Desktop Entry]\nType=Application\nName=Papel de parede\nExec=sh /usr/local/bin/martim-wallpaper.sh\n' > "$R/skel/.config/autostart/martim-wallpaper.desktop"
 
-          # Menos RAM e CPU
           printf '[zram0]\nzram-size = ram / 2\ncompression-algorithm = zstd\n' > "$R/systemd/zram-generator.conf"
           mkdir -p "$R/sysctl.d" "$R/systemd/journald.conf.d"
           printf 'vm.swappiness=100\nvm.vfs_cache_pressure=100\n' > "$R/sysctl.d/99-leve.conf"
           printf '[Journal]\nSystemMaxUse=50M\nRuntimeMaxUse=30M\n' > "$R/systemd/journald.conf.d/00-limite.conf"
           ln -sf /usr/lib/systemd/system/earlyoom.service "$R/systemd/system/multi-user.target.wants/earlyoom.service"
           find "$R/systemd/system" \( -name 'reflector.service' -o -name 'choose-mirror.service' -o -name 'livecd-talk.service' -o -name 'livecd-alsa-restore.service' \) -prune -exec rm -rf {} +
+
+          test -x p/airootfs/usr/local/bin/archvista-winx
+          test -x p/airootfs/usr/local/bin/martim-wallpaper.sh
 
       - name: Compilar
         run: mkarchiso -v -w /tmp/w -o out p
