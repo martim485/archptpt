@@ -54,7 +54,7 @@ jobs:
             gvfs gvfs-mtp gvfs-gphoto2 gvfs-smb gvfs-afc \
             calamares-git grub efibootmgr os-prober sudo rsync squashfs-tools \
             wine wine-mono wine-gecko winetricks vkd3d ttf-liberation \
-            alsa-lib alsa-plugins libpulse openal mpg123 cups dosbox ffmpeg gnutls giflib libpng libldap libxslt gsm faudio \
+            alsa-lib alsa-plugins libpulse openal mpg123 cups dosbox ffmpeg gnutls giflib libpng libldap libxslt gsm \
             gstreamer gst-plugins-base gst-plugins-base-libs gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav \
             libgphoto2 libusb libxcomposite libxinerama ocl-icd pcsclite perl samba sane sdl2-compat unixodbc v4l-utils \
             zram-generator earlyoom >> p/packages.x86_64
@@ -73,6 +73,22 @@ jobs:
             cups cups-pdf cups-filters ghostscript gutenprint foomatic-db-engine foomatic-db foomatic-db-ppds foomatic-db-gutenprint-ppds hplip system-config-printer \
             avahi nss-mdns sane simple-scan sane-airscan \
             pciutils usbutils lshw inxi dmidecode fwupd switcheroo-control power-profiles-daemon upower acpi acpid brightnessctl >> p/packages.x86_64
+
+          # Remove (com aviso) pacotes que não existam nos repositórios, em vez de falhar a compilação
+          mkdir -p /tmp/pdb/sync
+          if pacman --config p/pacman.conf -b /tmp/pdb -Sy >/dev/null 2>&1; then
+            awk 'NF && !/^#/ && !seen[$0]++' p/packages.x86_64 > /tmp/pk.txt
+            : > p/packages.x86_64
+            while read -r pk; do
+              if pacman --config p/pacman.conf -b /tmp/pdb -Si "$pk" >/dev/null 2>&1 || pacman --config p/pacman.conf -b /tmp/pdb -Sg "$pk" 2>/dev/null | grep -q .; then
+                echo "$pk" >> p/packages.x86_64
+              else
+                echo "::warning::Pacote não encontrado e removido da ISO: $pk"
+              fi
+            done < /tmp/pk.txt
+          else
+            echo "::warning::Não foi possível verificar os pacotes; a lista fica como está."
+          fi
 
           R=p/airootfs/etc
           mkdir -p "$R/pacman.d/hooks" "$R/lightdm/lightdm.conf.d" "$R/X11/xorg.conf.d" \
@@ -224,6 +240,8 @@ jobs:
                 /etc/systemd/system/pacman-init.service \
                 /etc/systemd/system/multi-user.target.wants/pacman-init.service \
                 /etc/systemd/system/multi-user.target.wants/sshd.service
+              rm -rf /etc/systemd/system/getty@tty1.service.d /etc/systemd/journald.conf.d/volatile-storage.conf /etc/systemd/logind.conf.d
+              pacman-key --init && pacman-key --populate archlinux || true
               passwd -l root
           EOF
 
