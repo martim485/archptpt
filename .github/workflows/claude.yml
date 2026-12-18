@@ -43,6 +43,7 @@ jobs:
             linux linux-headers \
             xorg-server xorg-xinit xorg-xrandr xorg-xdpyinfo xf86-input-libinput xf86-input-evdev xf86-input-wacom \
             xfce4 xfce4-whiskermenu-plugin xfce4-taskmanager xfce4-notifyd xfce4-screenshooter xfce4-terminal \
+            xfce4-clipman-plugin catfish pacman-contrib polkit \
             thunar-archive-plugin file-roller mousepad ristretto lightdm lightdm-gtk-greeter \
             networkmanager network-manager-applet modemmanager usb_modeswitch \
             firefox firefox-i18n-pt-pt \
@@ -62,7 +63,7 @@ jobs:
             lib32-mesa lib32-vulkan-icd-loader lib32-vulkan-intel lib32-vulkan-radeon lib32-vulkan-nouveau \
             nvidia-open nvidia-utils lib32-nvidia-utils nvidia-settings egl-wayland \
             xf86-video-amdgpu xf86-video-ati xf86-video-nouveau xf86-video-vesa xf86-video-fbdev \
-            intel-media-driver libva-intel-driver libva-mesa-driver libva-utils vdpauinfo \
+            intel-media-driver libva-intel-driver libva-utils vdpauinfo \
             vulkan-tools mesa-utils \
             bluez bluez-utils bluez-hid2hci blueman \
             cups cups-pdf cups-filters ghostscript gutenprint foomatic-db-engine foomatic-db foomatic-db-ppds foomatic-db-gutenprint-ppds hplip system-config-printer \
@@ -86,7 +87,18 @@ jobs:
 
           R=p/airootfs/etc
           mkdir -p "$R/pacman.d/hooks" "$R/lightdm/lightdm.conf.d" "$R/X11/xorg.conf.d" \
-            "$R/systemd/system/multi-user.target.wants" "$R/systemd/system/sockets.target.wants"
+            "$R/systemd/system/multi-user.target.wants" "$R/systemd/system/sockets.target.wants" \
+            "$R/polkit-1/rules.d" "$R/sudoers.d"
+
+          cat > "$R/polkit-1/rules.d/49-calamares.rules" <<'EOF'
+          polkit.addRule(function(action, subject) {
+            if (action.id.indexOf("io.calamares.calamares.") === 0 && subject.isInGroup("wheel")) {
+              return polkit.Result.YES;
+            }
+          });
+          EOF
+
+          printf '%%wheel ALL=(ALL:ALL) ALL\n' > "$R/sudoers.d/99-archvista-wheel"
 
           echo 'LANG=pt_PT.UTF-8' > "$R/locale.conf"
           echo 'KEYMAP=pt-latin1' > "$R/vconsole.conf"
@@ -123,15 +135,15 @@ jobs:
           done < <(grep -rlZ 'archisobasedir=' p/syslinux p/efiboot p/grub 2>/dev/null || true)
 
           C="$R/calamares"
-          mkdir -p "$C/modules" "$R/sudoers.d" "$R/skel/Desktop" "$R/skel/.config"
-          echo 'live ALL=(ALL) NOPASSWD: ALL' > "$R/sudoers.d/live"
-          printf '[Desktop Entry]\nType=Application\nName=Instalar o Arch\nExec=sudo -E calamares\nIcon=archvista\n' > "$R/skel/Desktop/instalar.desktop"
+          mkdir -p "$C/modules" "$R/skel/Desktop" "$R/skel/.config"
+          printf 'live ALL=(ALL) NOPASSWD: ALL\n%%wheel ALL=(ALL) NOPASSWD: /usr/bin/calamares\n' > "$R/sudoers.d/live"
+          printf '[Desktop Entry]\nType=Application\nName=Instalar o Arch\nExec=sudo -n -E calamares\nIcon=archvista\n' > "$R/skel/Desktop/instalar.desktop"
 
           python - <<'EOF'
           from pathlib import Path
           prof = Path("p/profiledef.sh")
           txt = prof.read_text(encoding="utf-8")
-          entry = 'file_permissions+=(["/etc/skel/Desktop/instalar.desktop"]="0:0:755" ["/etc/sudoers.d/live"]="0:0:440" ["/usr/local/bin/archvista-brand-os"]="0:0:755" ["/usr/local/bin/archvista-about"]="0:0:755" ["/usr/local/bin/archvista-hardware-report"]="0:0:755" ["/usr/local/bin/martim-wallpaper.sh"]="0:0:755" ["/usr/local/bin/archvista-winx"]="0:0:755")'
+          entry = 'file_permissions+=(["/etc/skel/Desktop/instalar.desktop"]="0:0:755" ["/etc/sudoers.d/live"]="0:0:440" ["/etc/sudoers.d/99-archvista-wheel"]="0:0:440" ["/etc/polkit-1/rules.d/49-calamares.rules"]="0:0:644" ["/usr/local/bin/archvista-brand-os"]="0:0:755" ["/usr/local/bin/archvista-about"]="0:0:755" ["/usr/local/bin/archvista-hardware-report"]="0:0:755" ["/usr/local/bin/martim-wallpaper.sh"]="0:0:755" ["/usr/local/bin/archvista-winx"]="0:0:755" ["/usr/local/bin/archvista-update"]="0:0:755" ["/usr/local/bin/archvista-mint-theme.sh"]="0:0:755" ["/usr/local/bin/archvista-vermouth"]="0:0:755")'
           if entry not in txt:
               txt = txt.rstrip() + "\n" + entry + "\n"
               prof.write_text(txt, encoding="utf-8")
@@ -216,27 +228,16 @@ jobs:
           dontChroot: false
           timeout: 600
           script:
-            - |
-              KERNEL_IMAGE="$(find /usr/lib/modules -mindepth 2 -maxdepth 2 -name vmlinuz -print -quit)"
-              test -n "$KERNEL_IMAGE" && cp "$KERNEL_IMAGE" /boot/vmlinuz-linux
-              rm -f /etc/mkinitcpio.conf.d/archiso.conf
-              printf "ALL_kver='/boot/vmlinuz-linux'\nPRESETS=('default')\ndefault_image='/boot/initramfs-linux.img'\n" > /etc/mkinitcpio.d/linux.preset
-              pacman -Rns --noconfirm calamares-git || true
-              if id live >/dev/null 2>&1; then
-                pkill -KILL -u live || true
-                userdel -rf live || true
-              fi
-              rm -rf /etc/sudoers.d/live /etc/lightdm/lightdm.conf.d/50-live.conf \
-                /etc/pacman.d/hooks/99-live.hook /etc/pacman.d/hooks/98-archvista-branding.hook \
-                /etc/pacman.d/hooks/98-instalador.hook /etc/calamares \
-                /etc/skel/Desktop/instalar.desktop
-              rm -f /etc/systemd/system/etc-pacman.d-gnupg.mount \
-                /etc/systemd/system/pacman-init.service \
-                /etc/systemd/system/multi-user.target.wants/pacman-init.service \
-                /etc/systemd/system/multi-user.target.wants/sshd.service
-              rm -rf /etc/systemd/system/getty@tty1.service.d /etc/systemd/journald.conf.d/volatile-storage.conf /etc/systemd/logind.conf.d
-              pacman-key --init && pacman-key --populate archlinux || true
-              passwd -l root
+            - command: "/bin/sh -c 'set -e; k=$(find /usr/lib/modules -mindepth 2 -maxdepth 2 -name vmlinuz -print -quit); test -n \"$k\"; cp \"$k\" /boot/vmlinuz-linux'"
+            - command: "/bin/sh -c 'rm -f /etc/mkinitcpio.conf.d/archiso.conf && printf \"ALL_kver=/boot/vmlinuz-linux\\nPRESETS=(default)\\ndefault_image=/boot/initramfs-linux.img\\n\" > /etc/mkinitcpio.d/linux.preset'"
+            - command: "/bin/sh -c 'pacman -Rns --noconfirm calamares-git || true'"
+            - command: "/bin/sh -c 'if id live >/dev/null 2>&1; then pkill -KILL -u live || true; userdel -rf live || true; fi'"
+            - command: "/bin/sh -c 'for f in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf; do [ -f \"$f\" ] && sed -i \"/^autologin-user=/d;/^autologin-session=/d\" \"$f\" || true; done'"
+            - command: "/bin/sh -c 'rm -rf /etc/sudoers.d/live /etc/polkit-1/rules.d/49-calamares.rules /etc/lightdm/lightdm.conf.d/50-live.conf /etc/pacman.d/hooks/99-live.hook /etc/pacman.d/hooks/98-archvista-branding.hook /etc/pacman.d/hooks/98-instalador.hook /etc/calamares /etc/skel/Desktop/instalar.desktop /usr/share/applications/calamares.desktop /home/*/Desktop/instalar.desktop /home/*/Desktop/calamares.desktop'"
+            - command: "/bin/sh -c 'for d in /usr/share/applications/*calamares*.desktop; do [ -f \"$d\" ] && (grep -q '^NoDisplay=' \"$d\" && sed -i 's/^NoDisplay=.*/NoDisplay=true/' \"$d\" || echo 'NoDisplay=true' >> \"$d\"); done; true'"
+            - command: "/bin/sh -c 'rm -f /etc/systemd/system/etc-pacman.d-gnupg.mount /etc/systemd/system/pacman-init.service /etc/systemd/system/multi-user.target.wants/pacman-init.service /etc/systemd/system/multi-user.target.wants/sshd.service && rm -rf /etc/systemd/system/getty@tty1.service.d /etc/systemd/journald.conf.d/volatile-storage.conf /etc/systemd/logind.conf.d'"
+            - command: "/bin/sh -c 'rm -rf /var/cache/pacman/pkg/* || true'"
+            - command: "/bin/sh -c 'pacman-key --init && pacman-key --populate archlinux || true; passwd -l root'"
           EOF
 
           printf 'kernel: linux\n' > "$C/modules/initcpio.conf"
@@ -252,7 +253,22 @@ jobs:
           crypttabOptions: luks
           EOF
 
-          printf 'defaultGroups: [ wheel ]\nsudoersGroup: wheel\nsetRootPassword: false\nsetHostname: EtcFile\nwriteHostsFile: true\n' > "$C/modules/users.conf"
+          cat > "$C/modules/users.conf" <<'EOF'
+          defaultGroups:
+            - wheel
+          sudoersGroup: wheel
+          setRootPassword: false
+          setPassword: true
+          doAutoLogin: false
+          setHostname: EtcFile
+          writeHostsFile: true
+          EOF
+
+          cat > "$C/modules/networkcfg.conf" <<'EOF'
+          setHostname: true
+          writeHostsFile: true
+          EOF
+
           printf 'displaymanagers: [ lightdm ]\nbasicSetup: false\ndefaultDesktopEnvironment:\n  executable: startxfce4\n  desktopFile: xfce\n' > "$C/modules/displaymanager.conf"
           printf 'efiBootLoader: "grub"\nefiBootloaderId: "ArchVista"\ninstallEFIFallback: true\ngrubInstall: "grub-install"\ngrubMkconfig: "grub-mkconfig"\ngrubCfg: "/boot/grub/grub.cfg"\n' > "$C/modules/bootloader.conf"
 
@@ -271,6 +287,18 @@ jobs:
           </svg>
           EOF
           cp p/airootfs/usr/share/pixmaps/archvista-logo.svg p/airootfs/usr/share/icons/hicolor/scalable/apps/archvista.svg
+
+          cat > p/airootfs/usr/local/bin/archvista-vermouth <<'EOF'
+          #!/bin/sh
+          set -eu
+          export WINEPREFIX="${WINEPREFIX:-$HOME/.wine}"
+          if command -v wine >/dev/null 2>&1; then
+            exec wine "$@"
+          fi
+          echo "Wine não encontrado." >&2
+          exit 1
+          EOF
+          chmod 755 p/airootfs/usr/local/bin/archvista-vermouth
 
           cat > p/airootfs/usr/local/bin/archvista-brand-os <<'EOF'
           #!/bin/sh
@@ -309,6 +337,42 @@ jobs:
           Exec = /bin/sh -c "sed -i -e 's|Generic GNU/Linux|ArchVista|g' -e 's|Generic|ArchVista|g' /usr/share/calamares/branding/archvista/branding.desc || true"
           EOF
 
+          cat > p/airootfs/usr/local/bin/archvista-update <<'EOF'
+          #!/bin/sh
+          set -eu
+          echo "=== ArchVista: verificador de atualizações ==="
+          if command -v checkupdates >/dev/null 2>&1; then
+            checkupdates || true
+          fi
+          echo
+          read -r -p "Aplicar atualizações com pacman -Syu? [s/N] " r
+          case "$r" in
+            s|S|y|Y) sudo pacman -Syu ;;
+          esac
+          EOF
+          chmod 755 p/airootfs/usr/local/bin/archvista-update
+
+          cat > p/airootfs/usr/share/applications/archvista-update.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Gestor de Atualizações
+          Comment=Verificar e instalar atualizações do sistema
+          Exec=xfce4-terminal -x archvista-update
+          Icon=system-software-update
+          Categories=System;
+          Terminal=false
+          EOF
+
+          cat > p/airootfs/usr/local/bin/archvista-mint-theme.sh <<'EOF'
+          #!/bin/sh
+          [ -f "$HOME/.config/.mint-style-ok" ] && exit 0
+          xfconf-query -c xsettings -p /Net/ThemeName -s "Windows-7" 2>/dev/null || true
+          xfconf-query -c xsettings -p /Net/IconThemeName -s "Windows-7" 2>/dev/null || true
+          xfconf-query -c xfwm4 -p /general/theme -s "Windows-7" 2>/dev/null || true
+          touch "$HOME/.config/.mint-style-ok"
+          EOF
+          chmod 755 p/airootfs/usr/local/bin/archvista-mint-theme.sh
+
           DOC=p/airootfs/usr/share/doc/archvista
           mkdir -p "$DOC"
           cat > "$DOC/README.md" <<'EOF'
@@ -317,7 +381,7 @@ jobs:
           **Uma distribuição criada por Martim Loução.**
 
           O ArchVista é um sistema baseado em Arch Linux, personalizado com um ambiente
-          XFCE e uma experiência visual inspirada nos ambientes Windows Vista/7.
+          XFCE, visual original Windows-7 e toques inspirados no Linux Mint.
           EOF
 
           cat > p/airootfs/usr/local/bin/archvista-about <<'EOF'
@@ -442,7 +506,7 @@ jobs:
                       wrapMode: Text.WordWrap
                       color: "#ffffff"
                       font.pixelSize: 26
-                      text: "<font color='#55c8ff'><b>Sobre o ArchVista</b></font><br/><br/>Ambiente XFCE com um visual inspirado no Windows 7,<br/>em português de Portugal."
+                      text: "<font color='#55c8ff'><b>Sobre o ArchVista</b></font><br/><br/>Ambiente XFCE com visual original Windows-7,<br/>toques inspirados no Linux Mint e português de Portugal."
                   }
               }
 
@@ -567,7 +631,7 @@ jobs:
           #!/bin/sh
           c=$(zenity --list --title="Menu rápido" --text="Win + X" --hide-header --column="Ação" \
             "Explorador de ficheiros" "Gestor de tarefas" "Definições" "Terminal" "Executar..." \
-            "Relatório de hardware" "Terminar sessão" "Reiniciar" "Desligar" --width=320 --height=430) || exit 0
+            "Relatório de hardware" "Gestor de atualizações" "Terminar sessão" "Reiniciar" "Desligar" --width=320 --height=470) || exit 0
           case "$c" in
             "Explorador de ficheiros") exec thunar ;;
             "Gestor de tarefas") exec xfce4-taskmanager ;;
@@ -575,6 +639,7 @@ jobs:
             "Terminal") exec xfce4-terminal ;;
             "Executar...") exec xfrun4 ;;
             "Relatório de hardware") exec xfce4-terminal -x sh /usr/local/bin/archvista-hardware-report ;;
+            "Gestor de atualizações") exec xfce4-terminal -x archvista-update ;;
             "Terminar sessão") exec xfce4-session-logout --logout ;;
             "Reiniciar") exec systemctl reboot ;;
             "Desligar") exec systemctl poweroff ;;
@@ -583,12 +648,12 @@ jobs:
           chmod 755 p/airootfs/usr/local/bin/archvista-winx
 
           mkdir -p "$R/binfmt.d" p/airootfs/usr/share/applications
-          printf ':DOSWin:M::MZ::/usr/bin/wine:\n' > "$R/binfmt.d/wine.conf"
+          printf ':DOSWin:M::MZ::/usr/local/bin/archvista-vermouth:\n' > "$R/binfmt.d/wine.conf"
           cat > p/airootfs/usr/share/applications/wine-exe.desktop <<'EOF'
           [Desktop Entry]
           Type=Application
           Name=Abrir com Wine
-          Exec=wine start /unix %f
+          Exec=archvista-vermouth start /unix %f
           MimeType=application/x-ms-dos-executable;application/vnd.microsoft.portable-executable;application/x-msdownload;application/x-msi;
           NoDisplay=true
           Terminal=false
@@ -643,16 +708,20 @@ jobs:
           EOF
           chmod 755 p/airootfs/usr/local/bin/martim-wallpaper.sh
           printf '[Desktop Entry]\nType=Application\nName=Papel de parede\nExec=sh /usr/local/bin/martim-wallpaper.sh\n' > "$R/skel/.config/autostart/martim-wallpaper.desktop"
+          printf '[Desktop Entry]\nType=Application\nName=Estilo ArchVista\nExec=/usr/local/bin/archvista-mint-theme.sh\n' > "$R/skel/.config/autostart/archvista-mint-theme.desktop"
 
           printf '[zram0]\nzram-size = ram / 2\ncompression-algorithm = zstd\n' > "$R/systemd/zram-generator.conf"
           mkdir -p "$R/sysctl.d" "$R/systemd/journald.conf.d"
           printf 'vm.swappiness=100\nvm.vfs_cache_pressure=100\n' > "$R/sysctl.d/99-leve.conf"
-          printf '[Journal]\nSystemMaxUse=50M\nRuntimeMaxUse=30M\n' > "$R/systemd/journald.conf.d/00-limite.conf"
+          printf '[Journal]\nSystemMaxUse=32M\nRuntimeMaxUse=16M\n' > "$R/systemd/journald.conf.d/00-limite.conf"
           ln -sf /usr/lib/systemd/system/earlyoom.service "$R/systemd/system/multi-user.target.wants/earlyoom.service"
           find "$R/systemd/system" \( -name 'reflector.service' -o -name 'choose-mirror.service' -o -name 'livecd-talk.service' -o -name 'livecd-alsa-restore.service' \) -prune -exec rm -rf {} +
 
           test -x p/airootfs/usr/local/bin/archvista-winx
           test -x p/airootfs/usr/local/bin/martim-wallpaper.sh
+          test -x p/airootfs/usr/local/bin/archvista-update
+          test -x p/airootfs/usr/local/bin/archvista-mint-theme.sh
+          test -x p/airootfs/usr/local/bin/archvista-vermouth
 
       - name: Compilar
         run: mkarchiso -v -w /tmp/w -o out p
