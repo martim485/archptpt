@@ -132,9 +132,10 @@ jobs:
           printf '[Seat:*]\nautologin-user=live\nautologin-session=xfce\n' > /etc/lightdm/lightdm.conf.d/50-live.conf
           echo 'live ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/live
           chmod 440 /etc/sudoers.d/live
+          printf '[Desktop Entry]\nType=Application\nName=Instalar o ArchVista\nComment=Instalar o ArchVista no disco\nExec=sudo -E calamares\nIcon=archvista\nTerminal=false\nCategories=System;\n' > /usr/share/applications/archvista-instalar.desktop
+          chmod 755 /usr/share/applications/archvista-instalar.desktop
           mkdir -p /home/live/Desktop
-          printf '[Desktop Entry]\nType=Application\nName=Instalar o ArchVista\nExec=sudo -E calamares\nIcon=archvista\nTerminal=false\n' > /home/live/Desktop/instalar.desktop
-          chmod +x /home/live/Desktop/instalar.desktop
+          ln -sf /usr/share/applications/archvista-instalar.desktop /home/live/Desktop/instalar.desktop
           chown -R live:live /home/live
           EOF
           cat > "$R/systemd/system/archvista-live-setup.service" <<'EOF'
@@ -306,7 +307,7 @@ jobs:
               rm -rf /etc/systemd/system/getty@tty1.service.d /etc/systemd/journald.conf.d/volatile-storage.conf /etc/systemd/logind.conf.d
               pacman-key --init && pacman-key --populate archlinux || true
               sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
-              grep -q '^Server' /etc/pacman.d/mirrorlist || printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' >> /etc/pacman.d/mirrorlist
+              grep -q '^Server' /etc/pacman.d/mirrorlist || printf 'Server = https://geo.mirror.pkgbuild.com/\044repo/os/\044arch\n' >> /etc/pacman.d/mirrorlist
               mkdir -p /var/lib/archvista && touch /var/lib/archvista/primeira-atualizacao
               systemctl enable NetworkManager-wait-online.service archvista-primeira-atualizacao.service || true
               passwd -l root
