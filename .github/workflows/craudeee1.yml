@@ -64,7 +64,8 @@ jobs:
                 || echo "::warning::Não foi possível compilar o Docklike; a barra fica com a lista de tarefas normal."
               for f in /tmp/repo/xfce4-docklike-plugin-*.pkg.tar.zst; do
                 [ -e "$f" ] || continue
-                if ! bsdtar -tf "$f" | grep -q 'usr/lib/xfce4/panel/plugins/libdocklike.so'; then
+                bsdtar -tf "$f" > /tmp/docklike.lst
+                if ! grep -q 'usr/lib/xfce4/panel/plugins/libdocklike.so' /tmp/docklike.lst; then
                   rm -f "$f"
                   echo "::warning::O Docklike compilado instala o plugin fora de /usr/lib; foi ignorado e a barra fica com a lista de tarefas normal."
                 fi
@@ -195,15 +196,20 @@ jobs:
           Wants=network-online.target
           After=network-online.target
           [Service]
-          Type=oneshot
-          TimeoutStartSec=0
+          Type=simple
+          Nice=19
+          CPUSchedulingPolicy=idle
+          IOSchedulingClass=idle
+          CPUWeight=10
           ExecStart=/bin/sh /usr/local/bin/archvista-primeira-atualizacao
           [Install]
           WantedBy=multi-user.target
           EOF
           cat > p/airootfs/usr/local/bin/archvista-primeira-atualizacao <<'EOF'
           #!/bin/sh
-          # Atualiza todos os pacotes; só apaga o marcador se correr bem (senão tenta no arranque seguinte)
+          # Espera o ambiente de trabalho assentar, depois atualiza todos os pacotes.
+          # Só apaga o marcador se correr bem (senão tenta no arranque seguinte)
+          sleep 90
           pacman -Syu --noconfirm || exit 1
           rm -f /var/lib/archvista/primeira-atualizacao
           # Se o kernel em uso foi substituído, reinicia para não ficar sem módulos
@@ -213,7 +219,6 @@ jobs:
           find "$R/systemd/system" \( -name 'systemd-networkd*' -o -name 'iwd.service' \) -prune -exec rm -rf {} +
           ln -sf /usr/lib/systemd/system/lightdm.service "$R/systemd/system/display-manager.service"
           ln -sf /usr/lib/systemd/system/NetworkManager.service "$R/systemd/system/multi-user.target.wants/NetworkManager.service"
-          ln -sf /usr/lib/systemd/system/ModemManager.service "$R/systemd/system/multi-user.target.wants/ModemManager.service"
           ln -sf /usr/lib/systemd/system/bluetooth.service "$R/systemd/system/multi-user.target.wants/bluetooth.service"
           ln -sf /usr/lib/systemd/system/power-profiles-daemon.service "$R/systemd/system/multi-user.target.wants/power-profiles-daemon.service"
           for s in cups avahi-daemon; do
@@ -1070,15 +1075,49 @@ jobs:
             python -c "from PIL import Image; Image.open('p/airootfs/usr/share/backgrounds/martim.png').convert('RGB').resize((800, 600)).save('p/syslinux/splash.png')"
           fi
           mkdir -p "$R/default/grub.d"
-          printf 'GRUB_DISTRIBUTOR="ArchVista"\nGRUB_BACKGROUND="/boot/grub/archvista.png"\nGRUB_GFXMODE=auto\nGRUB_COLOR_NORMAL="white/black"\nGRUB_COLOR_HIGHLIGHT="white/blue"\nGRUB_DISABLE_OS_PROBER=false\nGRUB_TIMEOUT=5\n' > "$R/default/grub.d/10-archvista.cfg"
+          printf 'GRUB_DISTRIBUTOR="ArchVista"\nGRUB_BACKGROUND="/boot/grub/archvista.png"\nGRUB_GFXMODE=auto\nGRUB_COLOR_NORMAL="white/black"\nGRUB_COLOR_HIGHLIGHT="white/blue"\nGRUB_DISABLE_OS_PROBER=false\nGRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT="quiet loglevel=3 nowatchdog workqueue.power_efficient=1"\n' > "$R/default/grub.d/10-archvista.cfg"
 
           # Menos RAM e CPU
           printf '[zram0]\nzram-size = ram / 2\ncompression-algorithm = zstd\n' > "$R/systemd/zram-generator.conf"
           mkdir -p "$R/sysctl.d" "$R/systemd/journald.conf.d"
-          printf 'vm.swappiness=100\nvm.vfs_cache_pressure=100\n' > "$R/sysctl.d/99-leve.conf"
+          printf 'vm.swappiness=180\nvm.page-cluster=0\nvm.vfs_cache_pressure=50\nkernel.nmi_watchdog=0\n' > "$R/sysctl.d/99-leve.conf"
           printf '[Journal]\nSystemMaxUse=50M\nRuntimeMaxUse=30M\n' > "$R/systemd/journald.conf.d/00-limite.conf"
           ln -sf /usr/lib/systemd/system/earlyoom.service "$R/systemd/system/multi-user.target.wants/earlyoom.service"
           find "$R/systemd/system" \( -name 'reflector.service' -o -name 'choose-mirror.service' -o -name 'livecd-talk.service' -o -name 'livecd-alsa-restore.service' \) -prune -exec rm -rf {} +
+
+          # Mais leve (tudo seguro: não retira nenhuma função)
+          mkdir -p "$R/systemd/system.conf.d" "$R/systemd/coredump.conf.d" "$R/udev/rules.d" "$R/cloud" \
+            "$R/firefox/policies" "$R/systemd/system/timers.target.wants"
+          # desliga o cloud-init (serve para servidores na nuvem e atrasa o arranque)
+          touch "$R/cloud/cloud-init.disabled"
+          # desligar mais depressa quando um serviço não responde
+          printf '[Manager]\nDefaultTimeoutStopSec=10s\n' > "$R/systemd/system.conf.d/10-archvista.conf"
+          # sem ficheiros de diagnóstico de falhas (poupa disco e CPU)
+          printf '[Coredump]\nStorage=none\nProcessSizeMax=0\n' > "$R/systemd/coredump.conf.d/10-archvista.conf"
+          # escalonador de disco adequado a cada tipo de disco
+          cat > "$R/udev/rules.d/60-ioschedulers.rules" <<'EOF'
+          ACTION=="add|change", KERNEL=="nvme[0-9]*", ATTR{queue/scheduler}="none"
+          ACTION=="add|change", KERNEL=="sd[a-z]|mmcblk[0-9]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="mq-deadline"
+          ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="bfq"
+          EOF
+          # limpeza semanal de SSD
+          ln -sf /usr/lib/systemd/system/fstrim.timer "$R/systemd/system/timers.target.wants/fstrim.timer"
+          # Firefox sem telemetria, estudos nem recomendações em segundo plano
+          cat > "$R/firefox/policies/policies.json" <<'EOF'
+          {"policies":{"DisableTelemetry":true,"DisableFirefoxStudies":true,"DisablePocket":true,"DontCheckDefaultBrowser":true,"UserMessaging":{"WhatsNew":false,"ExtensionRecommendations":false,"SkipOnboarding":true}}}
+          EOF
+          # serviços de fundo (atualizações e firmware) com prioridade baixa: não travam o ambiente de trabalho
+          for u in packagekit fwupd; do
+            mkdir -p "$R/systemd/system/$u.service.d"
+            printf '[Service]\nNice=15\nCPUWeight=20\nIOSchedulingClass=idle\n' > "$R/systemd/system/$u.service.d/10-leve.conf"
+          done
+          # miniaturas: não processa ficheiros enormes no Thunar
+          mkdir -p "$R/skel/.config/tumbler"
+          printf '[PixbufThumbnailer]\nMaxFileSize=26214400\n\n[PopplerThumbnailer]\nMaxFileSize=10485760\n' > "$R/skel/.config/tumbler/tumbler.rc"
+          # imagem do sistema comprimida com zstd: descomprime bem mais depressa que xz (menos CPU no modo live e na instalação)
+          sed -i "s|^airootfs_image_tool_options=.*|airootfs_image_tool_options=('-comp' 'zstd' '-Xcompression-level' '15' '-b' '1M')|" p/profiledef.sh
+          # applet de impressoras (corre sempre em Python): as impressoras continuam a funcionar
+          printf '[Desktop Entry]\nType=Application\nHidden=true\n' > "$R/skel/.config/autostart/print-applet.desktop"
 
       - name: Compilar
         run: mkarchiso -v -w /tmp/w -o out p
