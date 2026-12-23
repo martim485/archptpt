@@ -1,0 +1,1264 @@
+name: ISO
+on:
+  workflow_dispatch:
+  push:
+concurrency:
+  group: iso
+  cancel-in-progress: true
+jobs:
+  iso:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --privileged
+      volumes:
+        - /usr/share/dotnet:/host/dotnet
+        - /usr/local/lib/android:/host/android
+        - /opt/ghc:/host/ghc
+    steps:
+      - name: Liberar espaço
+        run: |
+          rm -rf /host/dotnet/* /host/android/* /host/ghc/* 2>/dev/null || true
+          df -h / | tail -1
+
+      - name: Instalador
+        run: |
+          set -euo pipefail
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm archiso base-devel git sudo python-pillow ttf-liberation librsvg gtk3
+          sed -i 's/ debug / !debug /' /etc/makepkg.conf
+          id builder >/dev/null 2>&1 || useradd --create-home builder
+          printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder
+          chmod 0440 /etc/sudoers.d/builder
+          install -d -o builder -g builder /build/aur /tmp/repo
+          rm -rf /tmp/repo/*
+          for pkg in ckbcomp calamares-git; do
+            rm -rf "/build/aur/$pkg"
+            sudo -u builder git clone --depth 1 "https://aur.archlinux.org/$pkg.git" "/build/aur/$pkg"
+            (cd "/build/aur/$pkg" && sudo -u builder makepkg -si --noconfirm --cleanbuild)
+            find "/build/aur/$pkg" -maxdepth 1 -type f -name '*.pkg.tar.zst' -exec cp -t /tmp/repo {} +
+          done
+          test -n "$(find /tmp/repo -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+
+          # Vermouth (opcional): se não compilar, a ISO fica sem ele e o resto continua
+          (
+            set +e
+            rm -rf /build/aur/vermouth
+            sudo -u builder git clone --depth 1 https://aur.archlinux.org/vermouth.git /build/aur/vermouth \
+              && (cd /build/aur/vermouth && sudo -u builder makepkg -s --noconfirm --cleanbuild) \
+              && find /build/aur/vermouth -maxdepth 1 -type f -name '*.pkg.tar.zst' -exec cp -t /tmp/repo {} + \
+              || echo "::warning::Não foi possível compilar o Vermouth; a ISO fica sem ele."
+          )
+
+          # Docklike (opcional): barra de tarefas com programas fixados, como no Windows
+          (
+            set +e
+            if pacman -Si xfce4-docklike-plugin >/dev/null 2>&1; then
+              echo "Docklike existe nos repositórios oficiais"
+            else
+              rm -rf /build/aur/xfce4-docklike-plugin
+              sudo -u builder git clone --depth 1 https://aur.archlinux.org/xfce4-docklike-plugin.git /build/aur/xfce4-docklike-plugin \
+                && (cd /build/aur/xfce4-docklike-plugin && sudo -u builder makepkg -s --noconfirm --cleanbuild) \
+                && find /build/aur/xfce4-docklike-plugin -maxdepth 1 -type f -name '*.pkg.tar.zst' -exec cp -t /tmp/repo {} + \
+                || echo "::warning::Não foi possível compilar o Docklike; a barra fica com a lista de tarefas normal."
+              for f in /tmp/repo/xfce4-docklike-plugin-*.pkg.tar.zst; do
+                [ -e "$f" ] || continue
+                bsdtar -tf "$f" > /tmp/docklike.lst
+                if ! grep -q 'usr/lib/xfce4/panel/plugins/libdocklike.so' /tmp/docklike.lst; then
+                  rm -f "$f"
+                  echo "::warning::O Docklike compilado instala o plugin fora de /usr/lib; foi ignorado e a barra fica com a lista de tarefas normal."
+                fi
+              done
+            fi
+          )
+          repo-add /tmp/repo/custom.db.tar.gz /tmp/repo/*.pkg.tar.zst
+
+      - name: Preparar
+        run: |
+          set -euo pipefail
+          rm -rf p out /tmp/w
+          cp -a /usr/share/archiso/configs/releng p
+
+          # Ativar [multilib] no pacman.conf do perfil
+          grep -q '^\[multilib\]' p/pacman.conf || printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> p/pacman.conf
+
+          # Repositório local para o pacote Calamares compilado a partir do AUR
+          sed -i '/^\[core\]/i [custom]\nSigLevel = Optional TrustAll\nServer = file:///tmp/repo\n' p/pacman.conf
+
+          # Base, ambiente XFCE, rede, som, instalador, Wine e otimizações
+          printf '%s\n' \
+            linux linux-headers \
+            xorg-server xorg-xinit xorg-xrandr xorg-xdpyinfo xf86-input-libinput xf86-input-wacom \
+            xfce4 xfce4-whiskermenu-plugin xfce4-docklike-plugin xfce4-taskmanager xfce4-notifyd xfce4-screenshooter xfce4-terminal \
+            thunar-archive-plugin file-roller mousepad ristretto lightdm lightdm-gtk-greeter \
+            networkmanager network-manager-applet modemmanager usb_modeswitch \
+            firefox firefox-i18n-pt-pt \
+            pipewire pipewire-pulse pipewire-alsa pipewire-jack wireplumber pavucontrol xfce4-pulseaudio-plugin \
+            gvfs gvfs-mtp gvfs-smb \
+            calamares-git grub efibootmgr os-prober sudo rsync squashfs-tools \
+            wine wine-mono wine-gecko winetricks vkd3d ttf-liberation noto-fonts ttf-dejavu adwaita-icon-theme papirus-icon-theme \
+            flatpak gnome-software packagekit archlinux-appstream-data xdg-desktop-portal-gtk polkit-gnome \
+            alsa-lib alsa-plugins libpulse openal mpg123 cups dosbox ffmpeg gnutls giflib libpng libldap libxslt gsm \
+            gstreamer gst-plugins-base gst-plugins-base-libs gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav \
+            libgphoto2 libusb libxcomposite libxinerama ocl-icd pcsclite perl samba sane sdl2-compat unixodbc v4l-utils \
+            zram-generator earlyoom xcape zenity light-locker icoutils vermouth >> p/packages.x86_64
+
+          # Drivers, firmwares, microcodes, áudio, rede, Bluetooth, impressoras, scanners e DKMS
+          printf '%s\n' \
+            linux-firmware intel-ucode amd-ucode sof-firmware alsa-firmware alsa-ucm-conf alsa-utils \
+            dkms broadcom-wl-dkms \
+            mesa vulkan-icd-loader vulkan-intel vulkan-radeon vulkan-nouveau \
+            lib32-mesa lib32-vulkan-icd-loader lib32-vulkan-intel lib32-vulkan-radeon lib32-vulkan-nouveau \
+            nvidia-open nvidia-utils lib32-nvidia-utils nvidia-settings egl-wayland \
+            xf86-video-amdgpu xf86-video-vesa xf86-video-fbdev \
+            intel-media-driver libva-intel-driver libva-mesa-driver libva-utils vdpauinfo \
+            vulkan-tools mesa-utils \
+            bluez bluez-utils bluez-hid2hci blueman \
+            cups cups-pdf cups-filters ghostscript gutenprint foomatic-db-engine foomatic-db foomatic-db-ppds foomatic-db-gutenprint-ppds hplip system-config-printer \
+            avahi nss-mdns sane simple-scan sane-airscan \
+            ntfs-3g exfatprogs dosfstools mtools \
+            pciutils usbutils lshw inxi dmidecode fwupd switcheroo-control power-profiles-daemon upower acpi acpid brightnessctl >> p/packages.x86_64
+
+          # Remove (com aviso) pacotes que não existam nos repositórios, em vez de falhar a compilação
+          mkdir -p /tmp/pdb/sync
+          if pacman --config p/pacman.conf -b /tmp/pdb -Sy >/dev/null 2>&1; then
+            awk 'NF && !/^#/ && !seen[$0]++' p/packages.x86_64 > /tmp/pk.txt
+            : > p/packages.x86_64
+            while read -r pk; do
+              if pacman --config p/pacman.conf -b /tmp/pdb -Si "$pk" >/dev/null 2>&1 || [ -n "$(pacman --config p/pacman.conf -b /tmp/pdb -Sg "$pk" 2>/dev/null)" ]; then
+                echo "$pk" >> p/packages.x86_64
+              else
+                echo "::warning::Pacote não encontrado e removido da ISO: $pk"
+              fi
+            done < /tmp/pk.txt
+          else
+            echo "::warning::Não foi possível verificar os pacotes; a lista fica como está."
+          fi
+
+          R=p/airootfs/etc
+          mkdir -p "$R/pacman.d/hooks" "$R/lightdm/lightdm.conf.d" "$R/X11/xorg.conf.d" \
+            "$R/systemd/system/multi-user.target.wants" "$R/systemd/system/sockets.target.wants"
+
+          echo 'LANG=pt_PT.UTF-8' > "$R/locale.conf"
+          echo 'archvista' > "$R/hostname"
+          echo 'KEYMAP=pt-latin1' > "$R/vconsole.conf"
+          ln -sf /usr/share/zoneinfo/Europe/Lisbon "$R/localtime"
+          printf 'Section "InputClass"\n Identifier "kb"\n MatchIsKeyboard "on"\n Option "XkbLayout" "pt"\nEndSection\n' > "$R/X11/xorg.conf.d/00-keyboard.conf"
+
+          cat > "$R/pacman.d/hooks/99-live.hook" <<'EOF'
+          [Trigger]
+          Operation = Install
+          Operation = Upgrade
+          Type = Package
+          Target = glibc
+          [Action]
+          When = PostTransaction
+          Exec = /bin/sh -c "grep -qxF 'pt_PT.UTF-8 UTF-8' /etc/locale.gen || echo 'pt_PT.UTF-8 UTF-8' >> /etc/locale.gen; locale-gen"
+          EOF
+
+          # Modo live: o utilizador "live", o login automático e o ícone do instalador só são criados
+          # quando se arranca a partir da ISO (existe /run/archiso). Nada disto fica no sistema instalado.
+          mkdir -p p/airootfs/usr/local/bin
+          cat > p/airootfs/usr/local/bin/archvista-live-setup <<'EOF'
+          #!/bin/sh
+          getent group autologin >/dev/null 2>&1 || groupadd -r autologin
+          id live >/dev/null 2>&1 || useradd -m -G wheel,autologin -s /bin/bash live
+          passwd -d live
+          mkdir -p /etc/lightdm/lightdm.conf.d /etc/sudoers.d
+          printf '[Seat:*]\nautologin-user=live\nautologin-session=xfce\n' > /etc/lightdm/lightdm.conf.d/50-live.conf
+          echo 'live ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/live
+          chmod 440 /etc/sudoers.d/live
+          printf '[Desktop Entry]\nType=Application\nName=Instalar o ArchVista\nComment=Instalar o ArchVista no disco\nExec=sudo -E calamares\nIcon=archvista\nTerminal=false\nCategories=System;\n' > /usr/share/applications/archvista-instalar.desktop
+          chmod 755 /usr/share/applications/archvista-instalar.desktop
+          mkdir -p /home/live/Desktop
+          ln -sf /usr/share/applications/archvista-instalar.desktop /home/live/Desktop/instalar.desktop
+          sh /usr/local/bin/archvista-bateria /home/live/.config/xfce4/xfconf/xfce-perchannel-xml
+          chown -R live:live /home/live
+          EOF
+          cat > "$R/systemd/system/archvista-live-setup.service" <<'EOF'
+          [Unit]
+          Description=Preparar a sessão live do ArchVista
+          ConditionPathIsDirectory=/run/archiso
+          Before=lightdm.service
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/sh /usr/local/bin/archvista-live-setup
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          ln -sf /etc/systemd/system/archvista-live-setup.service "$R/systemd/system/multi-user.target.wants/archvista-live-setup.service"
+
+          # Primeira atualização no sistema instalado (só corre se existir o marcador criado na instalação)
+          cat > "$R/systemd/system/archvista-primeira-atualizacao.service" <<'EOF'
+          [Unit]
+          Description=Atualização inicial do ArchVista
+          ConditionPathExists=/var/lib/archvista/primeira-atualizacao
+          Wants=network-online.target
+          After=network-online.target
+          [Service]
+          Type=simple
+          Nice=19
+          CPUSchedulingPolicy=idle
+          IOSchedulingClass=idle
+          CPUWeight=10
+          ExecStart=/bin/sh /usr/local/bin/archvista-primeira-atualizacao
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          cat > p/airootfs/usr/local/bin/archvista-primeira-atualizacao <<'EOF'
+          #!/bin/sh
+          # Espera o ambiente de trabalho assentar, depois atualiza todos os pacotes.
+          # Só apaga o marcador se correr bem (senão tenta no arranque seguinte)
+          sleep 90
+          pacman -Syu --noconfirm || exit 1
+          rm -f /var/lib/archvista/primeira-atualizacao
+          # Se o kernel em uso foi substituído, reinicia para não ficar sem módulos
+          [ -d "/usr/lib/modules/$(uname -r)" ] || systemctl reboot
+          EOF
+
+          find "$R/systemd/system" \( -name 'systemd-networkd*' -o -name 'iwd.service' \) -prune -exec rm -rf {} +
+          ln -sf /usr/lib/systemd/system/lightdm.service "$R/systemd/system/display-manager.service"
+          ln -sf /usr/lib/systemd/system/NetworkManager.service "$R/systemd/system/multi-user.target.wants/NetworkManager.service"
+          ln -sf /usr/lib/systemd/system/bluetooth.service "$R/systemd/system/multi-user.target.wants/bluetooth.service"
+          ln -sf /usr/lib/systemd/system/power-profiles-daemon.service "$R/systemd/system/multi-user.target.wants/power-profiles-daemon.service"
+          for s in cups avahi-daemon; do
+            ln -sf "/usr/lib/systemd/system/$s.socket" "$R/systemd/system/sockets.target.wants/$s.socket"
+          done
+
+          # Desativa copy-to-RAM apenas onde ainda não exista copytoram=
+          while IFS= read -r -d '' f; do
+            if grep -q 'archisobasedir=%INSTALL_DIR%' "$f" && ! grep -q 'copytoram=' "$f"; then
+              sed -i 's/archisobasedir=%INSTALL_DIR%/& copytoram=n/g' "$f"
+            fi
+          done < <(grep -rlZ 'archisobasedir=' p/syslinux p/efiboot p/grub 2>/dev/null || true)
+
+          C="$R/calamares"
+          mkdir -p "$C/modules" "$R/skel/Desktop" "$R/skel/.config"
+
+          # Instalação do GRUB à prova de firmwares difíceis (PCs reais): se a instalação normal falhar,
+          # tenta em modo "removível", que não grava na NVRAM e arranca em qualquer UEFI
+          cat > p/airootfs/usr/local/bin/archvista-grub-install <<'EOF'
+          #!/bin/sh
+          efidir=""; bid=""
+          for a in "$@"; do
+            case "$a" in
+              --efi-directory=*) efidir="${a#*=}" ;;
+              --bootloader-id=*) bid="${a#*=}" ;;
+            esac
+          done
+          if [ -d /sys/firmware/efi ] && ! mountpoint -q /sys/firmware/efi/efivars 2>/dev/null; then
+            mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
+          fi
+          grub-install "$@" && exit 0
+          echo "grub-install falhou; a tentar sem gravar na NVRAM (modo removivel)..." >&2
+          if grub-install "$@" --no-nvram --removable; then
+            # O Calamares copia depois EFI/<id>/grubx64.efi para o caminho de recurso; garante que existe
+            if [ -n "$efidir" ] && [ -n "$bid" ] && [ -f "$efidir/EFI/BOOT/BOOTX64.EFI" ]; then
+              mkdir -p "$efidir/EFI/$bid"
+              cp -f "$efidir/EFI/BOOT/BOOTX64.EFI" "$efidir/EFI/$bid/grubx64.efi"
+            fi
+            exit 0
+          fi
+          echo "O GRUB tambem falhou em modo removivel." >&2
+          exit 1
+          EOF
+
+          # Garante entrada única de file_permissions no profiledef.sh
+          python - <<'EOF'
+          from pathlib import Path
+          prof = Path("p/profiledef.sh")
+          txt = prof.read_text(encoding="utf-8")
+          entry = 'file_permissions+=(["/usr/local/bin/archvista-live-setup"]="0:0:755" ["/usr/local/bin/archvista-primeira-atualizacao"]="0:0:755" ["/usr/local/bin/archvista-brand-os"]="0:0:755" ["/usr/local/bin/archvista-about"]="0:0:755" ["/usr/local/bin/archvista-hardware-report"]="0:0:755" ["/usr/local/bin/martim-wallpaper.sh"]="0:0:755" ["/usr/local/bin/archvista-winx"]="0:0:755" ["/usr/local/bin/archvista-aero"]="0:0:755" ["/usr/local/bin/archvista-cpu"]="0:0:755" ["/usr/local/bin/archvista-bateria"]="0:0:755" ["/usr/local/bin/archvista-ajustar-hardware"]="0:0:755" ["/usr/local/bin/archvista-grub-install"]="0:0:755")'
+          if entry not in txt:
+              txt = txt.rstrip() + "\n" + entry + "\n"
+              prof.write_text(txt, encoding="utf-8")
+          EOF
+
+          sed -i 's|^iso_name=.*|iso_name="archvista"|; s|^iso_publisher=.*|iso_publisher="Martim Loução"|; s|^iso_application=.*|iso_application="ArchVista - por Martim Loução"|' p/profiledef.sh
+
+          cat > "$C/settings.conf" <<'EOF'
+          modules-search: [ local ]
+          sequence:
+            - show:
+                - welcome
+                - locale
+                - keyboard
+                - partition
+                - users
+                - packagechooser@visual
+                - summary
+            - exec:
+                - partition
+                - mount
+                - unpackfs
+                - machineid
+                - locale
+                - keyboard
+                - localecfg
+                - fstab
+                - shellprocess
+                - contextualprocess@visual
+                - initcpiocfg
+                - initcpio
+                - users
+                - displaymanager
+                - networkcfg
+                - hwclock
+                - bootloader
+                - umount
+            - show:
+                - finished
+          instances:
+            - id: visual
+              module: packagechooser
+              config: packagechooser_visual.conf
+            - id: visual
+              module: contextualprocess
+              config: contextualprocess_visual.conf
+          branding: archvista
+          prompt-install: true
+          EOF
+
+          cat > "$C/modules/packagechooser_visual.conf" <<'EOF'
+          id: visual
+          mode: required
+          default: [ classico ]
+          labels:
+            step: "Aparência"
+          items:
+            - id: classico
+              name: "Clássico"
+              description: "O visual Windows 7. Mais leve e rápido."
+            - id: aero
+              name: "Clássico com efeitos Aero"
+              description: "Sombras e transparências. Pode pesar em PCs fracos."
+            - id: suave
+              name: "Suave"
+              description: "Cantos arredondados, ícones modernos e janelas translúcidas. Pode pesar em PCs fracos."
+          EOF
+
+          cat > "$C/modules/contextualprocess_visual.conf" <<'EOF'
+          dontChroot: false
+          timeout: 30
+          packagechooser_visual:
+            aero:
+              - "sed -i 's/name=\"use_compositing\" type=\"bool\" value=\"false\"/name=\"use_compositing\" type=\"bool\" value=\"true\"/' /etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
+            suave:
+              - "cp /usr/share/archvista/suave/xsettings.xml /usr/share/archvista/suave/xfwm4.xml /usr/share/archvista/suave/xfce4-panel.xml /etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/"
+              - "cp /usr/share/archvista/suave/gtk.css /usr/share/archvista/suave/settings.ini /etc/skel/.config/gtk-3.0/"
+          EOF
+
+          cat > "$C/modules/welcome.conf" <<'EOF'
+          requirements:
+            requiredStorage: 15
+            requiredRam: 1.0
+            check: [ storage, ram, root ]
+            required: [ storage, ram, root ]
+          EOF
+
+          cat > "$C/modules/locale.conf" <<'EOF'
+          region: "Europe"
+          zone: "Lisbon"
+          EOF
+
+          cat > "$C/modules/partition.conf" <<'EOF'
+          efi:
+            mountPoint: "/boot/efi"
+          initialPartitioningChoice: none
+          defaultFileSystemType: "ext4"
+          availableFileSystemTypes: [ "ext4", "btrfs" ]
+          EOF
+
+          cat > "$C/modules/mount.conf" <<'EOF'
+          extraMounts:
+            - { device: proc, fs: proc, mountPoint: /proc }
+            - { device: sys, fs: sysfs, mountPoint: /sys }
+            - { device: /dev, mountPoint: /dev, options: [ bind ] }
+            - { device: tmpfs, fs: tmpfs, mountPoint: /run }
+            - { device: /run/udev, mountPoint: /run/udev, options: [ bind ] }
+          extraMountsEfi:
+            - { device: efivarfs, fs: efivarfs, mountPoint: /sys/firmware/efi/efivars }
+          EOF
+
+          cat > "$C/modules/unpackfs.conf" <<'EOF'
+          unpack:
+            - source: /run/archiso/bootmnt/arch/x86_64/airootfs.sfs
+              sourcefs: squashfs
+              destination: ""
+          EOF
+
+          cat > "$C/modules/shellprocess.conf" <<'EOF'
+          dontChroot: false
+          timeout: 600
+          script:
+            - |
+              cp /usr/lib/modules/*/vmlinuz /boot/vmlinuz-linux
+              mkdir -p /boot/grub && cp /usr/share/backgrounds/martim.png /boot/grub/archvista.png
+              sh /usr/local/bin/archvista-bateria /etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml
+              sh /usr/local/bin/archvista-bateria /usr/share/archvista/suave
+              sh /usr/local/bin/archvista-ajustar-hardware
+              rm -f /etc/mkinitcpio.conf.d/archiso.conf
+              printf "ALL_kver='/boot/vmlinuz-linux'\nPRESETS=('default')\ndefault_image='/boot/initramfs-linux.img'\n" > /etc/mkinitcpio.d/linux.preset
+              pacman -Rns --noconfirm calamares-git ckbcomp || pacman -Rns --noconfirm calamares-git || true
+              if id live >/dev/null 2>&1; then
+                pkill -KILL -u live || true
+                userdel -rf live || true
+              fi
+              rm -rf /etc/sudoers.d/live /etc/lightdm/lightdm.conf.d/50-live.conf \
+                /etc/pacman.d/hooks/99-live.hook \
+                /etc/pacman.d/hooks/98-instalador.hook /etc/calamares \
+                /etc/skel/Desktop/instalar.desktop /usr/local/bin/archvista-live-setup \
+                /etc/systemd/system/archvista-live-setup.service \
+                /etc/systemd/system/multi-user.target.wants/archvista-live-setup.service \
+                /usr/share/calamares /usr/share/applications/calamares.desktop
+              rm -f /etc/systemd/system/etc-pacman.d-gnupg.mount \
+                /etc/systemd/system/pacman-init.service \
+                /etc/systemd/system/multi-user.target.wants/pacman-init.service \
+                /etc/systemd/system/multi-user.target.wants/sshd.service
+              rm -rf /etc/systemd/system/getty@tty1.service.d /etc/systemd/journald.conf.d/volatile-storage.conf /etc/systemd/logind.conf.d /etc/systemd/system/pacman-init.service.d
+              pacman-key --init && pacman-key --populate archlinux || true
+              sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
+              grep -q '^Server' /etc/pacman.d/mirrorlist || printf 'Server = https://geo.mirror.pkgbuild.com/\044repo/os/\044arch\n' >> /etc/pacman.d/mirrorlist
+              mkdir -p /var/lib/archvista && touch /var/lib/archvista/primeira-atualizacao
+              systemctl enable NetworkManager-wait-online.service archvista-primeira-atualizacao.service || true
+              passwd -l root
+          EOF
+
+          printf 'kernel: linux\n' > "$C/modules/initcpio.conf"
+
+          cat > "$C/modules/fstab.conf" <<'EOF'
+          mountOptions:
+            default: defaults,noatime
+            btrfs: defaults,noatime,compress=zstd
+          ssdExtraMountOptions:
+            ext4: discard
+            btrfs: discard=async
+          efiMountOptions: umask=0077
+          crypttabOptions: luks
+          EOF
+
+          printf 'defaultGroups: [ wheel ]\nsudoersGroup: wheel\nsetRootPassword: false\nsetHostname: EtcFile\nwriteHostsFile: true\n' > "$C/modules/users.conf"
+          printf 'displaymanagers: [ lightdm ]\nbasicSetup: false\ndefaultDesktopEnvironment:\n  executable: startxfce4\n  desktopFile: xfce\n' > "$C/modules/displaymanager.conf"
+          printf 'efiBootLoader: "grub"\nefiBootloaderId: "ArchVista"\ninstallEFIFallback: true\ngrubInstall: "/usr/local/bin/archvista-grub-install"\ngrubMkconfig: "grub-mkconfig"\ngrubCfg: "/boot/grub/grub.cfg"\n' > "$C/modules/bootloader.conf"
+
+          # Identidade visual e identificação do ArchVista
+          mkdir -p p/airootfs/usr/share/pixmaps p/airootfs/usr/share/icons/hicolor/scalable/apps p/airootfs/usr/local/bin p/airootfs/usr/share/applications
+          cat > p/airootfs/usr/share/pixmaps/archvista-logo.svg <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+            <defs>
+              <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#55c8ff"/>
+                <stop offset="1" stop-color="#0755b5"/>
+              </linearGradient>
+            </defs>
+            <rect x="12" y="12" width="232" height="232" rx="46" fill="#102c58"/>
+            <path d="M38 66 L88 66 L112 151 L137 66 L174 66 L199 151 L218 66 L232 66 L193 204 L158 204 L137 132 L115 204 L80 204 Z" fill="url(#g)" stroke="#d8f3ff" stroke-width="5" stroke-linejoin="round"/>
+            <path d="M46 48 Q128 16 210 48" fill="none" stroke="#fff" stroke-opacity=".65" stroke-width="7" stroke-linecap="round"/>
+          </svg>
+          EOF
+          cp p/airootfs/usr/share/pixmaps/archvista-logo.svg p/airootfs/usr/share/icons/hicolor/scalable/apps/archvista.svg
+
+          cat > p/airootfs/usr/local/bin/archvista-brand-os <<'EOF'
+          #!/bin/sh
+          set -eu
+          cat > /etc/os-release <<'EOR'
+          NAME="ArchVista"
+          PRETTY_NAME="ArchVista — por Martim Loução"
+          ID=archvista
+          ID_LIKE=arch
+          BUILD_ID=rolling
+          VARIANT="ArchVista Desktop"
+          LOGO=archvista
+          ANSI_COLOR="38;2;65;160;230"
+          EOR
+          EOF
+          chmod 755 p/airootfs/usr/local/bin/archvista-brand-os
+
+          cat > "$R/pacman.d/hooks/98-archvista-branding.hook" <<'EOF'
+          [Trigger]
+          Operation = Install
+          Operation = Upgrade
+          Type = Package
+          Target = filesystem
+          [Action]
+          When = PostTransaction
+          Exec = /bin/sh /usr/local/bin/archvista-brand-os
+          EOF
+
+          cat > "$R/pacman.d/hooks/98-instalador.hook" <<'EOF'
+          [Trigger]
+          Operation = Install
+          Type = Package
+          Target = calamares-git
+          [Action]
+          When = PostTransaction
+          Exec = /bin/sh -c "sed -i -e 's|Generic GNU/Linux|ArchVista|g' -e 's|Generic|ArchVista|g' /usr/share/calamares/branding/default/branding.desc || true"
+          EOF
+
+          DOC=p/airootfs/usr/share/doc/archvista
+          mkdir -p "$DOC"
+          cat > "$DOC/README.md" <<'EOF'
+          # ArchVista
+
+          **Uma distribuição criada por Martim Loução.**
+
+          O ArchVista é um sistema baseado em Arch Linux, personalizado com um ambiente
+          XFCE e uma experiência visual inspirada nos ambientes Windows Vista/7.
+          EOF
+
+          cat > p/airootfs/usr/local/bin/archvista-about <<'EOF'
+          #!/bin/sh
+          DOC=/usr/share/doc/archvista/README.md
+          if command -v mousepad >/dev/null 2>&1; then
+            exec mousepad "$DOC"
+          fi
+          exec xfce4-terminal -x sh -c "cat '$DOC'; printf 'Prima Enter para fechar...'; read -r _"
+          EOF
+          chmod 755 p/airootfs/usr/local/bin/archvista-about
+
+          cat > p/airootfs/usr/share/applications/archvista-about.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Sobre o ArchVista
+          Comment=Autoria, descrição e créditos da distribuição
+          Exec=archvista-about
+          Icon=archvista
+          Categories=System;
+          Terminal=false
+          EOF
+
+          cat > p/airootfs/etc/issue <<'EOF'
+          ArchVista — criado por Martim Loução
+          Baseado em Arch Linux
+          EOF
+          cat > p/airootfs/etc/motd <<'EOF'
+          ArchVista — criado por Martim Loução.
+          Projeto independente baseado em Arch Linux.
+          EOF
+
+          cat > p/airootfs/usr/local/bin/archvista-hardware-report <<'EOF'
+          #!/bin/sh
+          echo "=== ArchVista: hardware report ==="
+          echo
+          if command -v inxi >/dev/null 2>&1; then
+            inxi -Fazy
+          else
+            lspci -k
+            lsusb
+          fi
+          echo
+          printf 'Prima Enter para fechar...'
+          read -r _
+          EOF
+          chmod 755 p/airootfs/usr/local/bin/archvista-hardware-report
+
+          cat > p/airootfs/usr/share/applications/archvista-hardware-report.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Relatório de hardware
+          Comment=Ver componentes e controladores do computador
+          Exec=xfce4-terminal -x archvista-hardware-report
+          Icon=computer
+          Categories=System;Utility;
+          Terminal=false
+          EOF
+
+          # Instalador (Calamares) com a identidade do ArchVista
+          B="$C/branding/archvista"
+          mkdir -p "$B"
+          rsvg-convert -w 256 -h 256 p/airootfs/usr/share/pixmaps/archvista-logo.svg -o "$B/logo.png" \
+            || python -c "from PIL import Image; Image.new('RGB',(256,256),'#102c58').save('$B/logo.png')"
+          cat > "$B/branding.desc" <<'EOF'
+          ---
+          componentName: archvista
+          strings:
+            productName: ArchVista
+            shortProductName: ArchVista
+            version: "2026"
+            shortVersion: "2026"
+            versionedName: ArchVista 2026
+            shortVersionedName: ArchVista
+            bootloaderEntryName: ArchVista
+            productUrl: https://archlinux.org
+            supportUrl: https://wiki.archlinux.org
+            knownIssuesUrl: https://wiki.archlinux.org
+            releaseNotesUrl: https://archlinux.org
+          images:
+            productLogo: "logo.png"
+            productIcon: "logo.png"
+          slideshow: "show.qml"
+          slideshowAPI: 2
+          style:
+            sidebarBackground: "#0b2a55"
+            sidebarText: "#ffffff"
+            sidebarTextSelect: "#0b2a55"
+            sidebarTextHighlight: "#55c8ff"
+          EOF
+          cat > "$B/show.qml" <<'EOF'
+          import QtQuick 2.0
+          import calamares.slideshow 1.0
+
+          Presentation {
+              id: presentation
+
+              Timer {
+                  interval: 7000
+                  running: presentation.activatedInCalamares
+                  repeat: true
+                  onTriggered: presentation.goToNextSlide()
+              }
+
+              Slide {
+                  Rectangle { anchors.fill: parent; color: "#0b2a55" }
+                  Text {
+                      anchors.centerIn: parent
+                      width: parent.width * 0.8
+                      horizontalAlignment: Text.AlignHCenter
+                      wrapMode: Text.WordWrap
+                      color: "#ffffff"
+                      font.pixelSize: 26
+                      text: "<font color='#55c8ff'><b>Bem-vindo ao ArchVista</b></font><br/><br/>Uma distribuição criada por <b>Martim Loução</b>,<br/>baseada em Arch Linux."
+                  }
+              }
+
+              Slide {
+                  Rectangle { anchors.fill: parent; color: "#0b2a55" }
+                  Text {
+                      anchors.centerIn: parent
+                      width: parent.width * 0.8
+                      horizontalAlignment: Text.AlignHCenter
+                      wrapMode: Text.WordWrap
+                      color: "#ffffff"
+                      font.pixelSize: 26
+                      text: "<font color='#55c8ff'><b>Sobre o ArchVista</b></font><br/><br/>Ambiente XFCE com um visual inspirado no Windows 7,<br/>em português de Portugal."
+                  }
+              }
+
+              Slide {
+                  Rectangle { anchors.fill: parent; color: "#0b2a55" }
+                  Text {
+                      anchors.centerIn: parent
+                      width: parent.width * 0.8
+                      horizontalAlignment: Text.AlignHCenter
+                      wrapMode: Text.WordWrap
+                      color: "#ffffff"
+                      font.pixelSize: 26
+                      text: "<font color='#55c8ff'><b>Pronto para usar</b></font><br/><br/>Wine para abrir programas .exe, Bluetooth, impressoras<br/>e drivers para a maioria do hardware."
+                  }
+              }
+
+              Slide {
+                  Rectangle { anchors.fill: parent; color: "#0b2a55" }
+                  Text {
+                      anchors.centerIn: parent
+                      width: parent.width * 0.8
+                      horizontalAlignment: Text.AlignHCenter
+                      wrapMode: Text.WordWrap
+                      color: "#ffffff"
+                      font.pixelSize: 26
+                      text: "<font color='#55c8ff'><b>Leve e rápido</b></font><br/><br/>Otimizado para consumir pouca memória e CPU,<br/>ideal para computadores mais fracos."
+                  }
+              }
+          }
+          EOF
+
+          # Visual Windows 7
+          mkdir -p p/airootfs/usr/share/themes p/airootfs/usr/share/icons
+          rm -rf p/airootfs/usr/share/themes/Windows-7 p/airootfs/usr/share/icons/Windows-7
+          git clone --depth 1 https://github.com/B00merang-Project/Windows-7 p/airootfs/usr/share/themes/Windows-7
+          git clone --depth 1 https://github.com/B00merang-Artwork/Windows-7 p/airootfs/usr/share/icons/Windows-7
+          rm -rf p/airootfs/usr/share/themes/Windows-7/.git p/airootfs/usr/share/icons/Windows-7/.git
+          sed -i 's/^Inherits=.*/Inherits=Adwaita,hicolor/' p/airootfs/usr/share/icons/Windows-7/index.theme
+          rm -rf p/airootfs/usr/share/themes/Windows-7/gtk-4.0
+          gtk-update-icon-cache -q -f -t p/airootfs/usr/share/icons/Windows-7 || echo "::warning::Não foi possível criar a cache dos ícones Windows-7."
+
+          X="$R/skel/.config/xfce4/xfconf/xfce-perchannel-xml"
+          mkdir -p "$X"
+          cat > "$X/xsettings.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xsettings" version="1.0">
+            <property name="Net" type="empty">
+              <property name="ThemeName" type="string" value="Windows-7"/>
+              <property name="IconThemeName" type="string" value="Windows-7"/>
+              <property name="EnableAnimations" type="bool" value="false"/>
+              <property name="CursorBlink" type="bool" value="false"/>
+            </property>
+            <property name="Gtk" type="empty">
+              <property name="FontName" type="string" value="Noto Sans 9"/>
+              <property name="MonospaceFontName" type="string" value="DejaVu Sans Mono 9"/>
+              <property name="CursorThemeSize" type="int" value="24"/>
+            </property>
+            <property name="Xft" type="empty">
+              <property name="Antialias" type="int" value="1"/>
+              <property name="Hinting" type="int" value="1"/>
+              <property name="HintStyle" type="string" value="hintslight"/>
+              <property name="RGBA" type="string" value="rgb"/>
+            </property>
+          </channel>
+          EOF
+          cat > "$X/xfwm4.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfwm4" version="1.0">
+            <property name="general" type="empty">
+              <property name="theme" type="string" value="Windows-7"/>
+              <property name="button_layout" type="string" value="O|HMC"/>
+              <property name="title_alignment" type="string" value="left"/>
+              <property name="title_font" type="string" value="Noto Sans Bold 9"/>
+              <property name="double_click_action" type="string" value="maximize"/>
+              <property name="use_compositing" type="bool" value="false"/>
+              <property name="show_frame_shadow" type="bool" value="true"/>
+              <property name="show_popup_shadow" type="bool" value="true"/>
+              <property name="shadow_opacity" type="int" value="55"/>
+              <property name="vblank_mode" type="string" value="auto"/>
+            </property>
+          </channel>
+          EOF
+
+          cat > "$X/xfce4-panel.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-panel" version="1.0">
+            <property name="configver" type="int" value="2"/>
+            <property name="panels" type="array">
+              <value type="int" value="1"/>
+              <property name="panel-1" type="empty">
+                <property name="position" type="string" value="p=8;x=0;y=0"/>
+                <property name="position-locked" type="bool" value="false"/>
+                <property name="length" type="uint" value="100"/>
+                <property name="size" type="uint" value="42"/>
+                <property name="icon-size" type="uint" value="24"/>
+                <property name="background-style" type="uint" value="1"/>
+                <property name="background-rgba" type="array">
+                  <value type="double" value="0.04"/>
+                  <value type="double" value="0.13"/>
+                  <value type="double" value="0.26"/>
+                  <value type="double" value="0.82"/>
+                </property>
+                <property name="plugin-ids" type="array">
+                  <value type="int" value="1"/><value type="int" value="2"/><value type="int" value="3"/>
+                  <value type="int" value="4"/><value type="int" value="5"/><value type="int" value="6"/>
+                  <value type="int" value="7"/>
+                </property>
+              </property>
+            </property>
+            <property name="plugins" type="empty">
+              <property name="plugin-1" type="string" value="whiskermenu"/>
+              <property name="plugin-2" type="string" value="tasklist">
+                <property name="grouping" type="uint" value="1"/>
+                <property name="show-labels" type="bool" value="false"/>
+                <property name="flat-buttons" type="bool" value="true"/>
+                <property name="show-handle" type="bool" value="false"/>
+              </property>
+              <property name="plugin-3" type="string" value="separator">
+                <property name="expand" type="bool" value="true"/>
+                <property name="style" type="uint" value="0"/>
+              </property>
+              <property name="plugin-4" type="string" value="systray">
+                <property name="show-frame" type="bool" value="false"/>
+              </property>
+              <property name="plugin-5" type="string" value="pulseaudio"/>
+              <property name="plugin-6" type="string" value="clock">
+                <property name="mode" type="uint" value="2"/>
+                <property name="digital-layout" type="uint" value="3"/>
+                <property name="digital-time-format" type="string" value="%H:%M"/>
+                <property name="digital-date-format" type="string" value="%d/%m/%Y"/>
+              </property>
+              <property name="plugin-7" type="string" value="showdesktop"/>
+            </property>
+          </channel>
+          EOF
+
+          # Se o Docklike estiver na ISO, usa-o no lugar da lista de tarefas: os programas fixados ficam junto ao botão Iniciar
+          if grep -qx 'xfce4-docklike-plugin' p/packages.x86_64; then
+            sed -i '/value="tasklist">/,/<\/property>/c\      <property name="plugin-2" type="string" value="docklike"/>' "$X/xfce4-panel.xml"
+          fi
+          cat > "$X/xfce4-desktop.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-desktop" version="1.0">
+            <property name="desktop-icons" type="empty">
+              <property name="icon-size" type="uint" value="48"/>
+              <property name="file-icons" type="empty">
+                <property name="show-home" type="bool" value="true"/>
+                <property name="show-trash" type="bool" value="true"/>
+                <property name="show-filesystem" type="bool" value="false"/>
+                <property name="show-removable" type="bool" value="true"/>
+              </property>
+            </property>
+          </channel>
+          EOF
+          mkdir -p "$R/skel/.config/xfce4/panel"
+          printf 'button-icon=archvista\nshow-button-title=false\nbutton-title-visible=false\nbutton-icon-visible=true\nmenu-width=420\nmenu-height=520\nprofile-shape=0\nfavorites=firefox.desktop,thunar.desktop,org.gnome.Software.desktop,xfce4-terminal.desktop,archvista-about.desktop,xfce4-settings-manager.desktop\n' > "$R/skel/.config/xfce4/panel/whiskermenu-1.rc"
+
+          # Pastas do utilizador fixas (o ícone do instalador no modo live fica em ~/Desktop)
+          mkdir -p "$R/xdg"
+          printf 'enabled=False\n' > "$R/xdg/user-dirs.conf"
+          printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\nXDG_DOWNLOAD_DIR="$HOME/Downloads"\nXDG_DOCUMENTS_DIR="$HOME/Documents"\n' > "$R/skel/.config/user-dirs.dirs"
+          mkdir -p "$R/skel/Downloads" "$R/skel/Documents"
+
+          # GTK 3 em todo o lado (inclui o instalador e o ecrã de login)
+          mkdir -p "$R/gtk-3.0" "$R/skel/.config/gtk-3.0"
+          printf '[Settings]\ngtk-theme-name=Windows-7\ngtk-icon-theme-name=Windows-7\ngtk-font-name=Noto Sans 9\ngtk-cursor-theme-size=24\ngtk-enable-animations=false\ngtk-cursor-blink=false\n' > "$R/gtk-3.0/settings.ini"
+          cp "$R/gtk-3.0/settings.ini" "$R/skel/.config/gtk-3.0/settings.ini"
+
+          # Ajusta o sistema instalado ao hardware: remove drivers de marcas que este computador não tem.
+          # Se não conseguir identificar o hardware (por exemplo numa máquina virtual), não remove nada.
+          cat > p/airootfs/usr/local/bin/archvista-ajustar-hardware <<'EOF'
+          #!/bin/sh
+          SYS="${ARCHVISTA_SYS:-/sys}"
+          CPUINFO="${ARCHVISTA_CPUINFO:-/proc/cpuinfo}"
+          [ -d "$SYS/bus/pci/devices" ] || exit 0
+          intel=no; amd=no; nvidia=no; broadcom=no
+          for d in "$SYS"/bus/pci/devices/*; do
+            [ -r "$d/class" ] && [ -r "$d/vendor" ] || continue
+            class=$(cat "$d/class"); vendor=$(cat "$d/vendor")
+            case "$class" in
+              0x03*) case "$vendor" in
+                       0x8086) intel=yes ;;
+                       0x1002|0x1022) amd=yes ;;
+                       0x10de) nvidia=yes ;;
+                     esac ;;
+              0x0280*) [ "$vendor" = 0x14e4 ] && broadcom=yes ;;
+            esac
+          done
+
+          remover() {
+            lista=""
+            for p in "$@"; do pacman -Q "$p" >/dev/null 2>&1 && lista="$lista $p"; done
+            [ -n "$lista" ] || return 0
+            # shellcheck disable=SC2086
+            pacman -Rns --noconfirm $lista >/dev/null 2>&1 && return 0
+            for p in $lista; do pacman -Rns --noconfirm "$p" >/dev/null 2>&1 || true; done
+          }
+
+          # placas gráficas: só mexe se identificar pelo menos uma de Intel, AMD ou Nvidia
+          if [ "$intel$amd$nvidia" != nonono ]; then
+            [ "$nvidia" = yes ] || remover nvidia-open nvidia-utils lib32-nvidia-utils nvidia-settings egl-wayland
+            [ "$intel" = yes ] || remover vulkan-intel lib32-vulkan-intel intel-media-driver libva-intel-driver
+            [ "$amd" = yes ] || remover vulkan-radeon lib32-vulkan-radeon xf86-video-amdgpu
+          fi
+
+          # Wi-Fi Broadcom antigo: só aí é preciso o driver de compilação automática (dkms)
+          [ "$broadcom" = yes ] || remover broadcom-wl-dkms dkms linux-headers
+
+          # microcódigo: só o do fabricante do processador
+          case "$(grep -m1 vendor_id "$CPUINFO" 2>/dev/null)" in
+            *GenuineIntel*) remover amd-ucode ;;
+            *AuthenticAMD*) remover intel-ucode ;;
+          esac
+          exit 0
+          EOF
+
+          # Portátil: mostra a bateria (com percentagem) na barra de tarefas. Num computador de secretária não faz nada.
+          cat > p/airootfs/usr/local/bin/archvista-bateria <<'EOF'
+          #!/bin/sh
+          # Uso: archvista-bateria <pasta com o xfce4-panel.xml>
+          SYS="${ARCHVISTA_SYS:-/sys}"
+          dir="$1"
+          [ -f "$dir/xfce4-panel.xml" ] || exit 0
+          laptop=no
+          for b in "$SYS"/class/power_supply/*; do
+            [ -r "$b/type" ] || continue
+            [ "$(cat "$b/type")" = Battery ] || continue
+            # ignora baterias de rato, teclado, comando, etc. (scope "Device")
+            [ "$(cat "$b/scope" 2>/dev/null)" = Device ] && continue
+            laptop=yes
+          done
+          case "$(cat "$SYS/class/dmi/id/chassis_type" 2>/dev/null)" in
+            8|9|10|14|30|31|32) laptop=yes ;;
+          esac
+          [ "$laptop" = yes ] || exit 0
+          grep -q 'power-manager-plugin' "$dir/xfce4-panel.xml" && exit 0
+          sed -i -e 's|<value type="int" value="5"/>|<value type="int" value="8"/><value type="int" value="5"/>|' \
+                 -e 's|<property name="plugin-7" type="string" value="showdesktop"/>|<property name="plugin-8" type="string" value="power-manager-plugin"/>\n    <property name="plugin-7" type="string" value="showdesktop"/>|' "$dir/xfce4-panel.xml"
+          printf '<?xml version="1.0" encoding="UTF-8"?>\n<channel name="xfce4-power-manager" version="1.0">\n  <property name="xfce4-power-manager" type="empty">\n    <property name="show-panel-label" type="int" value="1"/>\n  </property>\n</channel>\n' > "$dir/xfce4-power-manager.xml"
+          EOF
+
+          # Diagnóstico: quem usa mais processador (com um clique, sem terminal)
+          cat > p/airootfs/usr/local/bin/archvista-cpu <<'EOF'
+          #!/bin/sh
+          zenity --info --no-wrap --title="Diagnóstico" --text="A medir durante 40 segundos...\nDeixe o computador em paz e não feche esta janela." &
+          AVISO=$!
+          top -b -d 10 -n 5 -o %CPU -w 200 > /tmp/archvista-cpu.txt
+          kill "$AVISO" 2>/dev/null
+          TOTAL=$(ps -e --no-headers | wc -l)
+          KERNEL=$(ps -e -o pid=,ppid= | awk '$1==2 || $2==2' | wc -l)
+          {
+            echo "PROCESSOS: $TOTAL no total  =  $KERNEL do kernel (não se podem cortar)  +  $((TOTAL - KERNEL)) programas"
+            echo
+            echo "=== QUEM MAIS USA O PROCESSADOR ==="
+            awk '/^top -/{n++} {b[n]=b[n] $0 "\n"} END{printf "%s", b[n]}' /tmp/archvista-cpu.txt | head -22
+            echo
+            echo "=== NOMES QUE MAIS SE REPETEM (programas) ==="
+            ps -e -o pid=,ppid=,comm= | awk '$1!=2 && $2!=2 {print $3}' | sort | uniq -c | sort -rn | head -15
+          } > /tmp/archvista-cpu-final.txt
+          zenity --text-info --title="Diagnóstico do sistema" --width=950 --height=620 --filename=/tmp/archvista-cpu-final.txt
+          EOF
+          cat > p/airootfs/usr/share/applications/archvista-cpu.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Diagnóstico de CPU
+          Comment=Mostra que programas estão a usar mais processador
+          Exec=sh /usr/local/bin/archvista-cpu
+          Icon=utilities-system-monitor
+          Categories=System;Monitor;
+          Terminal=false
+          EOF
+
+          # Efeitos Aero: ligar/desligar (para computadores mais fracos)
+          cat > p/airootfs/usr/local/bin/archvista-aero <<'EOF'
+          #!/bin/sh
+          cur=$(xfconf-query -c xfwm4 -p /general/use_compositing 2>/dev/null)
+          if [ "$cur" = "false" ]; then
+            xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s true
+            zenity --info --title="Efeitos Aero" --text="Efeitos Aero ligados (sombras e transparências)."
+          else
+            xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s false
+            zenity --info --title="Efeitos Aero" --text="Efeitos Aero desligados (poupa processador e memória)."
+          fi
+          EOF
+          cat > p/airootfs/usr/share/applications/archvista-aero.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Efeitos Aero (ligar/desligar)
+          Comment=Sombras e transparências das janelas
+          Exec=sh /usr/local/bin/archvista-aero
+          Icon=preferences-desktop-theme
+          Categories=Settings;
+          Terminal=false
+          EOF
+
+          # Variante "Suave" (escolhida no instalador): ícones modernos, cantos arredondados e janelas translúcidas
+          SU=p/airootfs/usr/share/archvista/suave
+          mkdir -p "$SU"
+          sed -e 's|name="IconThemeName" type="string" value="Windows-7"|name="IconThemeName" type="string" value="Papirus"|' \
+              -e 's|name="EnableAnimations" type="bool" value="false"|name="EnableAnimations" type="bool" value="true"|' \
+              -e 's|Noto Sans 9|Noto Sans 10|' "$X/xsettings.xml" > "$SU/xsettings.xml"
+          sed -e 's|name="use_compositing" type="bool" value="false"/>|name="use_compositing" type="bool" value="true"/><property name="frame_opacity" type="int" value="92"/><property name="inactive_opacity" type="int" value="96"/><property name="popup_opacity" type="int" value="97"/>|' \
+              -e 's|name="shadow_opacity" type="int" value="55"|name="shadow_opacity" type="int" value="70"|' "$X/xfwm4.xml" > "$SU/xfwm4.xml"
+          sed -e 's|<value type="double" value="0.82"/>|<value type="double" value="0.58"/>|' \
+              -e 's|name="size" type="uint" value="42"|name="size" type="uint" value="46"|' "$X/xfce4-panel.xml" > "$SU/xfce4-panel.xml"
+          sed -e 's|gtk-icon-theme-name=Windows-7|gtk-icon-theme-name=Papirus|' -e 's|gtk-enable-animations=false|gtk-enable-animations=true|' -e 's|Noto Sans 9|Noto Sans 10|' "$R/gtk-3.0/settings.ini" > "$SU/settings.ini"
+          cat > "$SU/gtk.css" <<'EOF'
+          /* ArchVista - variante Suave */
+          button, entry, spinbutton, combobox button, .button { border-radius: 6px; }
+          button { padding: 4px 12px; transition: all 150ms ease; }
+          entry, spinbutton { padding: 3px 6px; }
+          menu, .menu, .popup, popover, tooltip { border-radius: 8px; }
+          menuitem { border-radius: 5px; margin: 1px 4px; padding: 3px 8px; }
+          scrollbar slider { border-radius: 8px; min-width: 8px; min-height: 8px; }
+          notebook tab { border-radius: 6px 6px 0 0; padding: 4px 12px; }
+          progressbar trough, progressbar progress { border-radius: 6px; }
+          scale trough, scale highlight { border-radius: 6px; }
+          switch, switch slider { border-radius: 12px; }
+          EOF
+
+          # A sessão deixa de arrancar sempre o ssh-agent e o gpg-agent (arrancam sozinhos quando alguma aplicação os pede)
+          cat > "$X/xfce4-session.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-session" version="1.0">
+            <property name="startup" type="empty">
+              <property name="ssh-agent" type="empty">
+                <property name="enabled" type="bool" value="false"/>
+              </property>
+              <property name="gpg-agent" type="empty">
+                <property name="enabled" type="bool" value="false"/>
+              </property>
+            </property>
+          </channel>
+          EOF
+
+          # Atalhos estilo Windows
+          cat > "$X/xfce4-keyboard-shortcuts.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-keyboard-shortcuts" version="1.0">
+            <property name="commands" type="empty">
+              <property name="custom" type="empty">
+                <property name="override" type="bool" value="true"/>
+                <property name="&lt;Primary&gt;Escape" type="string" value="xfce4-popup-whiskermenu"/>
+                <property name="&lt;Super&gt;e" type="string" value="thunar"/>
+                <property name="&lt;Super&gt;r" type="string" value="xfrun4"/>
+                <property name="&lt;Super&gt;x" type="string" value="sh /usr/local/bin/archvista-winx"/>
+                <property name="&lt;Super&gt;l" type="string" value="xflock4"/>
+                <property name="&lt;Super&gt;i" type="string" value="xfce4-settings-manager"/>
+                <property name="&lt;Primary&gt;&lt;Shift&gt;Escape" type="string" value="xfce4-taskmanager"/>
+                <property name="&lt;Super&gt;Print" type="string" value="xfce4-screenshooter"/>
+              </property>
+            </property>
+            <property name="xfwm4" type="empty">
+              <property name="custom" type="empty">
+                <property name="override" type="bool" value="true"/>
+                <property name="&lt;Super&gt;d" type="string" value="show_desktop_key"/>
+              </property>
+            </property>
+          </channel>
+          EOF
+
+          # A tecla Windows sozinha abre o menu Iniciar (envia Ctrl+Esc)
+          mkdir -p p/airootfs/etc/xdg/autostart
+          cat > p/airootfs/etc/xdg/autostart/xcape.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Tecla Windows
+          Exec=sh -c "xcape -e 'Super_L=Control_L|Escape;Super_R=Control_L|Escape'"
+          EOF
+
+          # Win + X: menu rápido
+          cat > p/airootfs/usr/local/bin/archvista-winx <<'EOF'
+          #!/bin/sh
+          c=$(zenity --list --title="Menu rápido" --text="Win + X" --hide-header --column="Ação" \
+            "Explorador de ficheiros" "Gestor de tarefas" "Definições" "Terminal" "Executar..." \
+            "Relatório de hardware" "Terminar sessão" "Reiniciar" "Desligar" --width=320 --height=430) || exit 0
+          case "$c" in
+            "Explorador de ficheiros") exec thunar ;;
+            "Gestor de tarefas") exec xfce4-taskmanager ;;
+            "Definições") exec xfce4-settings-manager ;;
+            "Terminal") exec xfce4-terminal ;;
+            "Executar...") exec xfrun4 ;;
+            "Relatório de hardware") exec xfce4-terminal -x sh /usr/local/bin/archvista-hardware-report ;;
+            "Terminar sessão") exec xfce4-session-logout --logout ;;
+            "Reiniciar") exec systemctl reboot ;;
+            "Desligar") exec systemctl poweroff ;;
+          esac
+          EOF
+
+          # .exe abrem com o Wine (duplo clique, com ou sem permissão de execução)
+          mkdir -p "$R/binfmt.d" p/airootfs/usr/share/applications
+          printf ':DOSWin:M::MZ::/usr/bin/wine:\n' > "$R/binfmt.d/wine.conf"
+          cat > p/airootfs/usr/share/applications/wine-exe.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Abrir com Wine
+          Exec=wine start /unix %f
+          MimeType=application/x-ms-dos-executable;application/vnd.microsoft.portable-executable;application/x-msdownload;application/x-msi;
+          NoDisplay=true
+          Terminal=false
+          EOF
+          printf '[Default Applications]\napplication/x-ms-dos-executable=wine-exe.desktop;wine.desktop\napplication/vnd.microsoft.portable-executable=wine-exe.desktop;wine.desktop\napplication/x-msdownload=wine-exe.desktop;wine.desktop\napplication/x-msi=wine-exe.desktop;wine.desktop\n' > "$R/skel/.config/mimeapps.list"
+
+          # Papel de parede
+          mkdir -p p/airootfs/usr/share/backgrounds
+          cat > /tmp/gen.py <<'EOF'
+          from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageChops
+          W, H = 1920, 1080
+          base = Image.new("RGB", (W, H))
+          d = ImageDraw.Draw(base)
+          for y in range(H):
+              t = y / H
+              d.line([(0, y), (W, y)], fill=(int(5 + 25 * t), int(35 + 85 * t), int(85 + 120 * t)))
+          glow = Image.new("RGB", (W, H), (0, 0, 0))
+          g = ImageDraw.Draw(glow)
+          g.ellipse((300, -300, 1700, 500), fill=(70, 150, 230))
+          g.ellipse((900, 500, 2100, 1300), fill=(30, 110, 200))
+          glow = glow.filter(ImageFilter.GaussianBlur(160))
+          img = ImageChops.screen(base, glow).convert("RGBA")
+          rays = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+          r = ImageDraw.Draw(rays)
+          for x0, x1, a in [(600, 1100, 40), (900, 1500, 30), (1200, 1900, 25), (300, 700, 22)]:
+              r.polygon([(960, -50), (x0, H), (x1, H)], fill=(190, 225, 255, a))
+          rays = rays.filter(ImageFilter.GaussianBlur(40))
+          img = Image.alpha_composite(img, rays)
+          try:
+              f = ImageFont.truetype("/usr/share/fonts/liberation/LiberationSans-Regular.ttf", 34)
+              t = ImageDraw.Draw(img)
+              t.text((W - 60, H - 80), "Martim Loução", font=f, fill=(255, 255, 255, 170), anchor="rs")
+          except Exception:
+              pass
+          img.convert("RGB").save("p/airootfs/usr/share/backgrounds/martim.png")
+
+          EOF
+          python /tmp/gen.py
+
+          # Mais papéis de parede (todos na mesma pasta, para aparecerem juntos nas Definições do ambiente de trabalho)
+          cat > /tmp/gen2.py <<'EOF'
+          import math, random, sys
+          from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageChops
+          W, H = 1920, 1080
+          OUT = sys.argv[1] if len(sys.argv) > 1 else "."
+
+          def vgrad(stops):
+              img = Image.new("RGB", (W, H))
+              d = ImageDraw.Draw(img)
+              for y in range(H):
+                  t = y / (H - 1)
+                  for i in range(len(stops) - 1):
+                      p0, c0 = stops[i]
+                      p1, c1 = stops[i + 1]
+                      if p0 <= t <= p1:
+                          k = (t - p0) / (p1 - p0)
+                          d.line([(0, y), (W, y)], fill=tuple(int(c0[j] + (c1[j] - c0[j]) * k) for j in range(3)))
+                          break
+              return img
+
+          def glow(base, shapes, blur):
+              layer = Image.new("RGB", (W, H), (0, 0, 0))
+              g = ImageDraw.Draw(layer)
+              for box, color in shapes:
+                  g.ellipse(box, fill=color)
+              return ImageChops.screen(base, layer.filter(ImageFilter.GaussianBlur(blur)))
+
+          def sign(img):
+              img = img.convert("RGBA")
+              try:
+                  f = ImageFont.truetype("/usr/share/fonts/liberation/LiberationSans-Regular.ttf", 34)
+                  ImageDraw.Draw(img).text((W - 60, H - 80), "Martim Loução", font=f, fill=(255, 255, 255, 150), anchor="rs")
+              except Exception:
+                  pass
+              return img.convert("RGB")
+
+          def save(img, name):
+              sign(img).save(f"{OUT}/{name}.png", optimize=True)
+
+          # 1. Pôr do sol
+          img = vgrad([(0, (28, 20, 70)), (0.55, (150, 60, 110)), (0.8, (245, 130, 80)), (1, (255, 190, 110))])
+          img = glow(img, [((560, 560, 1360, 1360), (255, 170, 90)), ((300, 700, 1620, 1500), (255, 110, 90))], 120)
+          rays = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+          r = ImageDraw.Draw(rays)
+          for x0, x1, a in [(200, 800, 30), (700, 1250, 40), (1100, 1750, 30)]:
+              r.polygon([(960, 820), (x0, -50), (x1, -50)], fill=(255, 220, 170, a))
+          img = Image.alpha_composite(img.convert("RGBA"), rays.filter(ImageFilter.GaussianBlur(35))).convert("RGB")
+          save(img, "archvista-por-do-sol")
+
+          # 2. Floresta
+          img = vgrad([(0, (6, 40, 34)), (0.6, (18, 96, 70)), (1, (60, 150, 90))])
+          img = glow(img, [((200, -250, 1300, 450), (110, 200, 130)), ((1100, 300, 2200, 1200), (30, 120, 80))], 150)
+          layers = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+          l = ImageDraw.Draw(layers)
+          random.seed(7)
+          for i in range(18):
+              x = random.randint(-100, W)
+              w = random.randint(60, 190)
+              l.polygon([(x, H), (x + w // 2, H - random.randint(350, 900)), (x + w, H)], fill=(4, 40, 28, random.randint(25, 60)))
+          img = Image.alpha_composite(img.convert("RGBA"), layers.filter(ImageFilter.GaussianBlur(12))).convert("RGB")
+          save(img, "archvista-floresta")
+
+          # 3. Noite estrelada
+          img = vgrad([(0, (4, 6, 22)), (0.7, (18, 20, 60)), (1, (50, 40, 100))])
+          img = glow(img, [((1100, -300, 2300, 700), (60, 50, 130))], 170)
+          stars = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+          s = ImageDraw.Draw(stars)
+          random.seed(21)
+          for i in range(520):
+              x, y = random.randint(0, W), random.randint(0, int(H * 0.85))
+              b = random.randint(110, 255)
+              r0 = random.choice([1, 1, 1, 2, 2, 3])
+              s.ellipse((x - r0, y - r0, x + r0, y + r0), fill=(b, b, 255, random.randint(120, 255)))
+          halo = stars.filter(ImageFilter.GaussianBlur(3))
+          img = Image.alpha_composite(Image.alpha_composite(img.convert("RGBA"), halo), stars).convert("RGB")
+          save(img, "archvista-noite")
+
+          # 4. Oceano
+          img = vgrad([(0, (3, 70, 110)), (0.5, (8, 130, 160)), (1, (3, 40, 80))])
+          img = glow(img, [((300, -350, 1500, 450), (90, 200, 220))], 150)
+          waves = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+          wv = ImageDraw.Draw(waves)
+          for k in range(7):
+              base_y = 520 + k * 85
+              amp, freq, ph = 28 + k * 7, 0.0045 - k * 0.0003, k * 1.3
+              pts = [(x, base_y + amp * math.sin(x * freq + ph)) for x in range(0, W + 20, 20)]
+              wv.polygon(pts + [(W, H), (0, H)], fill=(255 - k * 25, 255 - k * 8, 255, 28))
+          img = Image.alpha_composite(img.convert("RGBA"), waves.filter(ImageFilter.GaussianBlur(2))).convert("RGB")
+          save(img, "archvista-oceano")
+
+          # 5. Grafite (minimalista)
+          img = vgrad([(0, (22, 24, 30)), (1, (52, 56, 66))])
+          img = glow(img, [((-300, -400, 900, 500), (70, 80, 100)), ((1200, 600, 2300, 1500), (40, 60, 90))], 200)
+          save(img, "archvista-grafite")
+
+          # 6. Violeta
+          img = vgrad([(0, (40, 12, 80)), (0.6, (110, 40, 150)), (1, (200, 90, 160))])
+          img = glow(img, [((900, -300, 2100, 600), (210, 120, 230)), ((-200, 600, 900, 1400), (150, 60, 190))], 160)
+          save(img, "archvista-violeta")
+          EOF
+          python /tmp/gen2.py p/airootfs/usr/share/backgrounds
+          printf '[greeter]\nbackground=/usr/share/backgrounds/martim.png\ntheme-name=Windows-7\nicon-theme-name=Windows-7\nfont-name=Noto Sans 11\nxft-antialias=true\nxft-hintstyle=hintslight\nxft-rgba=rgb\nindicators=~host;~spacer;~clock;~spacer;~language;~session;~a11y;~power\nclock-format=%%H:%%M  %%d/%%m/%%Y\nposition=50%%,center\npanel-position=bottom\n' > "$R/lightdm/lightdm-gtk-greeter.conf"
+          mkdir -p "$R/skel/.config/autostart"
+          cat > p/airootfs/usr/local/bin/martim-wallpaper.sh <<'EOF'
+          #!/bin/sh
+          [ -f "$HOME/.config/.wp-feito" ] && exit 0
+          sleep 4
+          IMG=/usr/share/backgrounds/martim.png
+          for m in $(xrandr --listmonitors | awk 'NR>1{print $NF}'); do
+            xfconf-query -c xfce4-desktop -p "/backdrop/screen0/monitor$m/workspace0/last-image" -n -t string -s "$IMG"
+            xfconf-query -c xfce4-desktop -p "/backdrop/screen0/monitor$m/workspace0/image-style" -n -t int -s 5
+          done
+          for p in $(xfconf-query -c xfce4-desktop -l | grep last-image); do
+            xfconf-query -c xfce4-desktop -p "$p" -s "$IMG"
+          done
+          touch "$HOME/.config/.wp-feito"
+          EOF
+          printf '[Desktop Entry]\nType=Application\nName=Papel de parede\nExec=sh /usr/local/bin/martim-wallpaper.sh\n' > "$R/skel/.config/autostart/martim-wallpaper.desktop"
+
+          # Loja de aplicações: Flathub como origem de programas e agente de autenticação (para instalar)
+          mkdir -p "$R/flatpak/remotes.d" "$R/xdg/autostart"
+          curl -fsSL --retry 3 https://dl.flathub.org/repo/flathub.flatpakrepo -o "$R/flatpak/remotes.d/flathub.flatpakrepo" \
+            || { rm -f "$R/flatpak/remotes.d/flathub.flatpakrepo"; echo "::warning::Não foi possível obter o Flathub; a loja só mostra programas do Arch."; }
+          printf '[Desktop Entry]\nType=Application\nName=Autenticação\nExec=/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1\nOnlyShowIn=XFCE;\n' > "$R/xdg/autostart/polkit-agent.desktop"
+          printf '[Desktop Entry]\nType=Application\nHidden=true\n' > "$R/skel/.config/autostart/gnome-software-service.desktop"
+          cp "$R/skel/.config/autostart/gnome-software-service.desktop" "$R/skel/.config/autostart/org.gnome.Software.desktop"
+
+          # Menus de arranque com a identidade do ArchVista
+          grep -rl 'Arch Linux install medium' p/syslinux p/grub p/efiboot 2>/dev/null | xargs -r sed -i 's/Arch Linux install medium/ArchVista (modo live)/g' || true
+          if [ -f p/syslinux/splash.png ]; then
+            python -c "from PIL import Image; Image.open('p/airootfs/usr/share/backgrounds/martim.png').convert('RGB').resize((800, 600)).save('p/syslinux/splash.png')"
+          fi
+          mkdir -p "$R/default/grub.d"
+          printf 'GRUB_DISTRIBUTOR="ArchVista"\nGRUB_BACKGROUND="/boot/grub/archvista.png"\nGRUB_GFXMODE=auto\nGRUB_COLOR_NORMAL="white/black"\nGRUB_COLOR_HIGHLIGHT="white/blue"\nGRUB_DISABLE_OS_PROBER=false\nGRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT="quiet loglevel=3 nowatchdog workqueue.power_efficient=1"\n' > "$R/default/grub.d/10-archvista.cfg"
+
+          # Menos RAM e CPU
+          printf '[zram0]\nzram-size = ram / 2\ncompression-algorithm = lz4\n' > "$R/systemd/zram-generator.conf"
+          mkdir -p "$R/sysctl.d" "$R/systemd/journald.conf.d"
+          printf 'vm.swappiness=100\nvm.page-cluster=0\nvm.vfs_cache_pressure=50\nkernel.nmi_watchdog=0\n' > "$R/sysctl.d/99-leve.conf"
+          printf '[Journal]\nSystemMaxUse=50M\nRuntimeMaxUse=30M\n' > "$R/systemd/journald.conf.d/00-limite.conf"
+          ln -sf /usr/lib/systemd/system/earlyoom.service "$R/systemd/system/multi-user.target.wants/earlyoom.service"
+          find "$R/systemd/system" \( -name 'reflector.service' -o -name 'choose-mirror.service' -o -name 'livecd-talk.service' -o -name 'livecd-alsa-restore.service' -o -name 'sshd.service' \) -prune -exec rm -rf {} +
+          rm -rf "$R/systemd/system/getty@tty1.service.d"
+
+          # Mais leve (tudo seguro: não retira nenhuma função)
+          mkdir -p "$R/systemd/system.conf.d" "$R/systemd/coredump.conf.d" "$R/udev/rules.d" "$R/cloud" \
+            "$R/firefox/policies" "$R/systemd/system/timers.target.wants"
+          # desliga o cloud-init (serve para servidores na nuvem e atrasa o arranque)
+          touch "$R/cloud/cloud-init.disabled"
+          # desligar mais depressa quando um serviço não responde
+          printf '[Manager]\nDefaultTimeoutStopSec=10s\n' > "$R/systemd/system.conf.d/10-archvista.conf"
+          # sem ficheiros de diagnóstico de falhas (poupa disco e CPU)
+          printf '[Coredump]\nStorage=none\nProcessSizeMax=0\n' > "$R/systemd/coredump.conf.d/10-archvista.conf"
+          # escalonador de disco adequado a cada tipo de disco
+          cat > "$R/udev/rules.d/60-ioschedulers.rules" <<'EOF'
+          ACTION=="add|change", KERNEL=="nvme[0-9]*", ATTR{queue/scheduler}="none"
+          ACTION=="add|change", KERNEL=="sd[a-z]|mmcblk[0-9]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="mq-deadline"
+          ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="bfq"
+          EOF
+          # limpeza semanal de SSD
+          ln -sf /usr/lib/systemd/system/fstrim.timer "$R/systemd/system/timers.target.wants/fstrim.timer"
+          # Firefox sem telemetria, estudos nem recomendações em segundo plano
+          cat > "$R/firefox/policies/policies.json" <<'EOF'
+          {"policies":{"DisableTelemetry":true,"DisableFirefoxStudies":true,"DisablePocket":true,"DontCheckDefaultBrowser":true,"UserMessaging":{"WhatsNew":false,"ExtensionRecommendations":false,"SkipOnboarding":true}}}
+          EOF
+          # serviços de fundo (atualizações e firmware) com prioridade baixa: não travam o ambiente de trabalho
+          for u in packagekit fwupd; do
+            mkdir -p "$R/systemd/system/$u.service.d"
+            printf '[Service]\nNice=15\nCPUWeight=20\nIOSchedulingClass=idle\n' > "$R/systemd/system/$u.service.d/10-leve.conf"
+          done
+          # miniaturas: não processa ficheiros enormes no Thunar
+          mkdir -p "$R/skel/.config/tumbler"
+          printf '[PixbufThumbnailer]\nMaxFileSize=26214400\n\n[PopplerThumbnailer]\nMaxFileSize=10485760\n' > "$R/skel/.config/tumbler/tumbler.rc"
+          # imagem do sistema comprimida com zstd: descomprime bem mais depressa que xz (menos CPU no modo live e na instalação)
+          sed -i "s|^airootfs_image_tool_options=.*|airootfs_image_tool_options=('-comp' 'zstd' '-Xcompression-level' '15' '-b' '1M')|" p/profiledef.sh
+          # importação das chaves do pacman no arranque do modo live: só usa o processador quando está livre
+          mkdir -p "$R/systemd/system/pacman-init.service.d"
+          printf '[Service]\nNice=19\nCPUSchedulingPolicy=idle\nIOSchedulingClass=idle\n' > "$R/systemd/system/pacman-init.service.d/10-leve.conf"
+          # applets não urgentes arrancam mais tarde, para o processador não ter tudo de uma vez
+          printf '[Desktop Entry]\nType=Application\nName=Blueman\nExec=sh -c "sleep 12; ls /sys/class/bluetooth/hci* >/dev/null 2>&1 && exec blueman-applet"\nIcon=blueman\n' > "$R/skel/.config/autostart/blueman.desktop"
+          printf '[Desktop Entry]\nType=Application\nName=Bloqueio de ecrã\nExec=sh -c "sleep 15 && exec light-locker"\n' > "$R/skel/.config/autostart/light-locker.desktop"
+          # applet de impressoras (corre sempre em Python): as impressoras continuam a funcionar
+          printf '[Desktop Entry]\nType=Application\nHidden=true\n' > "$R/skel/.config/autostart/print-applet.desktop"
+
+      - name: Compilar
+        run: mkarchiso -v -w /tmp/w -o out p
+
+      - name: Guardar
+        uses: actions/upload-artifact@v4
+        with:
+          name: archvista
+          path: out/*.iso
+          compression-level: 0
